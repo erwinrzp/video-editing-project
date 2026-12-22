@@ -67,10 +67,60 @@ Lihat semua opsi dengan `python main.py <perintah> --help`.
   lambat, karena dibaca dari awal supaya hasilnya tepat.
 - Kode keluar: `0` berhasil, `1` error, `2` argumen salah, `130` atau `143` dihentikan.
 
+## Editor proyek (v0.2.0, tahap 1)
+
+`studio.py` menyusun banyak klip menjadi satu video lewat storyboard yang bisa disimpan dan
+dibuka kembali. Semuanya berjalan di komputer sendiri: tanpa AI, tanpa API key, dan tanpa
+internet. Video asli hanya dibaca. Semua perintah `main.py` di atas tetap sama.
+
+```bash
+# Buat proyek dari folder atau daftar video (urutan awal sesuai nama file)
+python studio.py new output/proyek/liburan assets/liburan/
+
+# Lihat dan ubah susunan
+python studio.py show output/proyek/liburan
+python studio.py move output/proyek/liburan shot-03 1
+python studio.py trim output/proyek/liburan shot-01 --mulai 1.2 --selesai 3.9
+python studio.py add output/proyek/liburan assets/tambahan.mp4 --urutan 2
+python studio.py remove output/proyek/liburan shot-02
+
+# Pengaturan video, lalu pengaturan satu klip
+python studio.py set output/proyek/liburan --ukuran 1080x1920 --fps 30 --warna hangat --fade-akhir 0.5
+python studio.py set output/proyek/liburan --musik assets/lagu.mp3 --volume-musik 0.2 --subtitle assets/teks.srt
+python studio.py set output/proyek/liburan --klip shot-01 --volume -5
+
+# Pratinjau 540p, setujui, lalu render
+python studio.py preview output/proyek/liburan
+python studio.py approve output/proyek/liburan
+python studio.py render output/proyek/liburan -o output/liburan.mp4
+```
+
+- Storyboard disimpan di `proyek.json` setiap ada perubahan, dengan satu versi sebelumnya di
+  `proyek.cadangan.json`.
+- Lokasi video dicatat, bukan disalin. Bila video dipindah, tunjuk lokasi barunya dengan
+  `python studio.py relink <proyek> V01 <file>`.
+- `render` menolak storyboard yang belum disetujui atau berubah setelah disetujui.
+- Gambar tiap klip di-encode satu kali dan disimpan di `cache/`. Mengubah urutan tidak
+  meng-encode ulang gambar, kecuali klip yang terkena fade atau proyek yang memakai subtitle.
+  Hapus cache dengan `python studio.py clean <proyek>`.
+- Setiap hasil di-decode penuh dan diperiksa jumlah frame, jarak antarframe, dan sinkron
+  audionya sebelum disimpan. Video sumber yang rusak pada bagian yang dipakai akan ditolak.
+- `--bingkai` mengatur video dengan rasio berbeda: `tepi-hitam`, `tepi-buram`, atau `penuh`
+  (dipotong agar memenuhi layar).
+- Musik, LUT, subtitle, dan normalisasi dimatikan dengan nilai `tidak`, misalnya
+  `--musik tidak`.
+- Video HDR diubah ke SDR. Ini membutuhkan FFmpeg dengan filter `zscale`.
+- Simpan proyek di dalam `output/` agar tidak ikut masuk GitHub.
+
 ## Struktur
 
 ```
 main.py             entry point command line
+studio.py           entry point editor proyek
+director/
+  storyboard.py     format storyboard, aturan edit, persetujuan
+  project.py        simpan, buka, dan periksa video sumber
+  timeline.py       render, pratinjau, cache, pemeriksaan hasil
 editor/
   ffmpeg.py         pemanggilan FFmpeg dan FFprobe lewat subprocess
   validation.py     validasi file, waktu, dan angka

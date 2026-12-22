@@ -1,0 +1,997 @@
+"""Pengujian editor proyek (tahap 1) dengan render sungguhan pada video buatan."""
+
+import array
+import contextlib
+import io
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from dataclasses import replace
+from fractions import Fraction
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+import studio  # noqa: E402
+from director import project as pj  # noqa: E402
+from director import storyboard as sb  # noqa: E402
+from director import timeline as tl  # noqa: E402
+from editor import ffmpeg  # noqa: E402
+from editor.errors import EditorError, FFmpegError, ValidationError  # noqa: E402
+
+SRT = "1\n00:00:00,000 --> 00:00:09,000\nHalo dunia\n"
+# Mesin menyeragamkan warna ke BT.709, jadi video acuan dikonversi dengan cara sama.
+TO_BT709 = "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p"
+IDENTITY_LUT = "LUT_3D_SIZE 2\n" + "".join(
+    f"{r} {g} {b}\n" for b in (0, 1) for g in (0, 1) for r in (0, 1)
+)
+
+
+def ffmpeg_raw(*args):
+    return subprocess.run(
+        ["ffmpeg", "-v", "error", "-nostdin", "-y", *map(str, args)],
+        check=True, capture_output=True,
+    ).stdout
+
+
+def make_video(path, size="320x240", duration=2, fps=25, tone=440, sound=None, extra=()):
+    """Video uji bergerak. sound = durasi audio bila berbeda dari gambar."""
+    args = ["-f", "lavfi", "-i", f"testsrc2=s={size}:r={fps}:d={duration}"]
+    if tone:
+        args += ["-f", "lavfi", "-i", f"sine=f={tone}:d={sound or duration}"]
+    ffmpeg_raw(*args, "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+               *extra, path)
+    return path
+
+
+def make_board(**settings):
+    """Storyboard contoh: V01 (4 dtk) dipakai shot-01, V02 (2 dtk) dipakai shot-02."""
+    board = sb.Storyboard("contoh", sb.Settings(lebar=320, tinggi=240, fps=25, **settings))
+    for name, duration in (("a", 4.0), ("b", 2.0)):
+        board, source_id = sb.add_source(board, sb.Source(f"{name}.mp4", 10, name, duration))
+        board = sb.add_shot(board, source_id)
+    return board
+
+
+def order(board):
+    return [shot.id for shot in board.shots]
+
+
+class StoryboardTests(unittest.TestCase):
+    def setUp(self):
+        self.board = make_board()
+
+    def test_add_source_reuses_same_content(self):
+        same = sb.Source("lain/a.mp4", 10, "a", 4.0)
+        board, source_id = sb.add_source(self.board, same)
+        self.assertEqual((board, source_id), (self.board, "V01"))
+        board, source_id = sb.add_source(self.board, replace(same, sidik_jari="c"))
+        self.assertEqual((source_id, len(board.sumber)), ("V03", 3))
+
+    def test_add_shot(self):
+        board = sb.add_shot(self.board, "V01", 1, 2, position=1)
+        self.assertEqual(order(board), ["shot-03", "shot-01", "shot-02"])
+        self.assertEqual((board.shots[0].mulai, board.shots[0].selesai), (1, 2))
+        for args in (("V09",), ("V01", 3, 5), ("V01", 2, 1), ("V01", 0, 1, 0), ("V01", 0, 1, 4)):
+            with self.subTest(args), self.assertRaises(ValidationError):
+                sb.add_shot(self.board, *args)
+
+    def test_new_shot_id_is_never_a_duplicate(self):
+        board = sb.add_shot(sb.remove_shot(self.board, "shot-01"), "V01")
+        self.assertEqual(order(board), ["shot-02", "shot-03"])
+
+    def test_remove_shot_keeps_source(self):
+        board = sb.remove_shot(self.board, "shot-01")
+        self.assertEqual(order(board), ["shot-02"])
+        self.assertIn("V01", board.sumber)
+        with self.assertRaises(ValidationError):
+            sb.remove_shot(board, "shot-01")
+
+    def test_move_shot(self):
+        board = sb.add_shot(self.board, "V01")
+        self.assertEqual(order(sb.move_shot(board, "shot-03", 1)), ["shot-03", "shot-01", "shot-02"])
+        self.assertEqual(order(sb.move_shot(board, "shot-01", 3)), ["shot-02", "shot-03", "shot-01"])
+        for position in (0, 4, -1, 1.5, True):
+            with self.subTest(position), self.assertRaises(ValidationError):
+                sb.move_shot(board, "shot-01", position)
+
+    def test_change_shot(self):
+        board = sb.change_shot(self.board, "shot-01", mulai=1.5, volume_db=-3, bisu=True)
+        self.assertEqual((board.shots[0].durasi, board.shots[0].bisu), (2.5, True))
+        for changes in ({"mulai": 4}, {"selesai": 4.5}, {"mulai": -1}, {"mulai": float("nan")},
+                        {"volume_db": 99}, {"bisu": 1}, {"catatan": None}, {"mulai": "1"}):
+            with self.subTest(changes), self.assertRaises(ValidationError):
+                sb.change_shot(self.board, "shot-01", **changes)
+
+    def test_change_settings(self):
+        board = sb.change_settings(self.board, bingkai="penuh", fade_akhir=0.5)
+        self.assertEqual((board.pengaturan.bingkai, board.pengaturan.fade_akhir), ("penuh", 0.5))
+        for changes in ({"lebar": 321}, {"lebar": 0}, {"tinggi": 240.0}, {"fps": 0}, {"fps": True},
+                        {"bingkai": "x"}, {"target_lufs": 0}, {"fade_awal": -1}, {"subtitle": ""}):
+            with self.subTest(changes), self.assertRaises(ValidationError):
+                sb.change_settings(self.board, **changes)
+        with self.assertRaises(ValidationError):
+            sb.ColorChoice(preset="ungu")
+        with self.assertRaises(ValidationError):
+            sb.Music(volume=3)
+
+    def test_rejected_edit_leaves_board_untouched(self):
+        before = sb.board_to_dict(self.board)
+        with self.assertRaises(ValidationError):
+            sb.change_shot(self.board, "shot-02", selesai=99)
+        self.assertEqual(sb.board_to_dict(self.board), before)
+
+    def test_frame_rate_and_counts(self):
+        for fps, expected in ((25, Fraction(25)), (29.97, Fraction(30000, 1001)),
+                              (23.976, Fraction(24000, 1001)), (59.94, Fraction(60000, 1001)),
+                              (12.5, Fraction(25, 2))):
+            with self.subTest(fps):
+                settings = replace(self.board.pengaturan, fps=fps)
+                self.assertEqual(settings.frame_rate, expected)
+        board = sb.change_shot(self.board, "shot-01", mulai=1, selesai=2.02)
+        self.assertEqual(board.frame_counts(), [26, 50])
+
+    def test_check_renderable(self):
+        sb.check_renderable(make_board(fade_awal=4, fade_akhir=2))
+        single = sb.remove_shot(make_board(fade_awal=1.5, fade_akhir=1), "shot-01")
+        empty = sb.remove_shot(single, "shot-02")
+        for board in (empty, single, make_board(fade_awal=5), make_board(fade_akhir=3)):
+            with self.subTest(board), self.assertRaises(ValidationError):
+                sb.check_renderable(board)
+
+    def test_content_hash(self):
+        base = sb.content_hash(self.board, {})
+        moved = {**self.board.sumber, "V01": replace(self.board.sumber["V01"], lokasi="x/a.mp4")}
+        approved = replace(self.board, persetujuan=sb.Approval(base, "kini"))
+        self.assertEqual(sb.content_hash(replace(self.board, sumber=moved), {}), base)
+        self.assertEqual(sb.content_hash(approved, {}), base)
+        for board, assets in (
+            (sb.move_shot(self.board, "shot-01", 2), {}),
+            (sb.change_shot(self.board, "shot-01", mulai=0.5), {}),
+            (sb.change_settings(self.board, fps=30), {}),
+            (self.board, {"musik": "lain"}),
+        ):
+            self.assertNotEqual(sb.content_hash(board, assets), base)
+
+    def test_approval(self):
+        board = sb.approve(self.board, {"musik": "a"}, "kini")
+        self.assertTrue(sb.is_approved(board, {"musik": "a"}))
+        self.assertFalse(sb.is_approved(self.board, {"musik": "a"}))
+        self.assertFalse(sb.is_approved(board, {"musik": "b"}))
+        self.assertFalse(sb.is_approved(sb.move_shot(board, "shot-01", 2), {"musik": "a"}))
+        with self.assertRaises(ValidationError):
+            sb.approve(make_board(fade_awal=9), {}, "kini")
+
+    def test_json_round_trip(self):
+        board = sb.change_settings(
+            self.board, fps=29.97, bingkai="tepi-buram",
+            warna=sb.ColorChoice("hangat", "/x/gaya.cube"), musik=sb.Music("/x/lagu.mp3", 0.35),
+            subtitle="/x/teks.srt", target_lufs=None, fade_awal=0.25, fade_akhir=0.5,
+        )
+        board = sb.change_shot(board, "shot-02", mulai=0.1 + 0.2, volume_db=-4.5, catatan="é 🎬")
+        board = replace(sb.move_shot(board, "shot-02", 1), persetujuan=sb.Approval("h", "kini"))
+        self.assertEqual(sb.board_from_dict(json.loads(json.dumps(sb.board_to_dict(board)))), board)
+
+    def test_bad_json_is_rejected(self):
+        def broken(change):
+            data = json.loads(json.dumps(sb.board_to_dict(self.board)))
+            change(data)
+            return data
+
+        changes = {
+            "versi baru": lambda d: d.update(versi=2),
+            "versi salah": lambda d: d.update(versi="1"),
+            "kunci asing": lambda d: d.update(lain=1),
+            "kunci kurang": lambda d: d["shots"][0].pop("mulai"),
+            "shots bukan daftar": lambda d: d.update(shots={}),
+            "sumber bukan objek": lambda d: d.update(sumber=[]),
+            "klip bukan objek": lambda d: d["shots"].append(1),
+            "warna bukan objek": lambda d: d["pengaturan"].update(warna=None),
+            "sumber tak dikenal": lambda d: d["shots"][0].update(sumber="V09"),
+            "id ganda": lambda d: d["shots"][0].update(id="shot-02"),
+            "melewati durasi": lambda d: d["shots"][0].update(selesai=9),
+            "angka raksasa": lambda d: d["shots"][0].update(selesai=10**400),
+            "ukuran raksasa": lambda d: d["pengaturan"].update(lebar=10**400),
+            "nama kosong": lambda d: d.update(nama=" "),
+        }
+        for name, change in changes.items():
+            with self.subTest(name), self.assertRaises(ValidationError):
+                sb.board_from_dict(broken(change))
+        for data in ([], None, {}, "x"):
+            with self.subTest(data), self.assertRaises(ValidationError):
+                sb.board_from_dict(data)
+
+
+class DirectorTestCase(unittest.TestCase):
+    """Folder sementara per tes, dan video uji yang dipakai bersama."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.shared = Path(tempfile.mkdtemp()).resolve()
+        cls.addClassCleanup(shutil.rmtree, cls.shared)
+        cls.a = make_video(cls.shared / "klip2.mp4")
+        cls.b = make_video(cls.shared / "klip10.mp4", "240x320", 1, 30, tone=880)
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp()).resolve()
+        self.addCleanup(shutil.rmtree, self.dir)
+        self.folder = self.dir / "proyek"
+
+    def new(self, *videos, **settings):
+        project, _ = pj.create_project(self.folder, "uji", videos or (self.a, self.b))
+        return self.save(project, sb.change_settings(project.board, **settings))
+
+    def save(self, project, board):
+        return pj.save_project(project, board)
+
+
+class ProjectTests(DirectorTestCase):
+    def test_create_from_folder(self):
+        broken = self.shared / "rusak.mp4"
+        broken.write_bytes(b"bukan video" * 100)
+        self.addCleanup(broken.unlink)
+        project, warnings = pj.create_project(self.folder, "uji", [self.shared])
+        board = project.board
+        self.assertEqual([Path(s.lokasi).name for s in board.sumber.values()],
+                         ["klip2.mp4", "klip10.mp4"])
+        self.assertEqual([(s.mulai, s.selesai) for s in board.shots], [(0, 2), (0, 1)])
+        settings = board.pengaturan
+        self.assertEqual((settings.lebar, settings.tinggi, settings.fps), (320, 240, 25))
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("rusak.mp4", warnings[0])
+
+    def test_create_refuses(self):
+        self.new()
+        broken = self.dir / "rusak.mp4"
+        broken.write_bytes(b"x" * 100)
+        empty = self.dir / "kosong"
+        empty.mkdir()
+        blocker = self.dir / "file"
+        blocker.touch()
+        for folder, video in ((self.folder, self.a), (self.dir / "x", broken),
+                              (self.dir / "x", empty), (self.dir / "x", self.dir / "hilang.mp4"),
+                              (blocker, self.a)):
+            with self.subTest(folder=folder, video=video), self.assertRaises(EditorError):
+                pj.create_project(folder, "uji", [video])
+        self.assertFalse((self.dir / "x").exists())
+
+    def test_reopen_in_new_process_is_identical(self):
+        project = self.new(fps=29.97, bingkai="penuh", fade_akhir=0.5, target_lufs=None)
+        board = sb.change_shot(project.board, "shot-01", mulai=0.1 + 0.2, catatan="é 🎬")
+        project = self.save(project, sb.move_shot(board, "shot-02", 1))
+        code = (
+            "import sys; from director import project as p; "
+            "sys.stdout.buffer.write(repr(p.open_project(sys.argv[1]).board).encode())"
+        )
+        result = subprocess.run([sys.executable, "-c", code, str(self.folder)], cwd=ROOT,
+                                check=True, capture_output=True)
+        self.assertEqual(result.stdout.decode(), repr(project.board))
+        self.assertEqual(pj.open_project(self.folder / pj.PROJECT_FILE).board, project.board)
+
+    def test_backup_keeps_previous_version(self):
+        project = self.new()
+        before = (self.folder / pj.PROJECT_FILE).read_bytes()
+        project = self.save(project, sb.move_shot(project.board, "shot-01", 2))
+        self.assertEqual((self.folder / pj.BACKUP_FILE).read_bytes(), before)
+        self.save(project, project.board)  # tanpa perubahan, cadangan tidak tergeser
+        self.assertEqual((self.folder / pj.BACKUP_FILE).read_bytes(), before)
+
+    def test_failed_save_keeps_old_project(self):
+        project = self.new()
+        before = (self.folder / pj.PROJECT_FILE).read_bytes()
+        changed = sb.move_shot(project.board, "shot-01", 2)
+        for target in ("os.fsync", "pathlib.Path.replace"):
+            with self.subTest(target), mock.patch(target, side_effect=OSError(28, "Disk penuh")):
+                with self.assertRaises(EditorError):
+                    pj.save_project(project, changed)
+            self.assertEqual((self.folder / pj.PROJECT_FILE).read_bytes(), before)
+            self.assertEqual(list(self.folder.glob("*.partial")) + list(self.folder.glob(".*")), [])
+
+    def test_save_refuses_when_file_changed_outside(self):
+        project = self.new()
+        self.save(project, sb.move_shot(project.board, "shot-01", 2))
+        with self.assertRaises(EditorError):
+            self.save(project, sb.remove_shot(project.board, "shot-01"))
+        self.assertEqual(len(pj.open_project(self.folder).board.shots), 2)
+
+    def test_broken_project_is_refused_and_untouched(self):
+        self.new()
+        file = self.folder / pj.PROJECT_FILE
+        newer = json.dumps({**json.loads(file.read_text("utf-8")), "versi": 99}).encode()
+        for content in (b"", b"{", b"\xff\xfe", b"[" * 100000, newer):
+            file.write_bytes(content)
+            with self.subTest(content[:10]), self.assertRaises(ValidationError):
+                pj.open_project(self.folder)
+            self.assertEqual(file.read_bytes(), content)
+        with self.assertRaises(ValidationError):
+            pj.open_project(self.dir / "tidak-ada")
+
+    def test_missing_video_and_relink(self):
+        video = shutil.copy(self.a, self.dir / "asal.mp4")
+        project = self.new(video)
+        project = self.save(project, sb.approve(project.board, {}, "kini"))
+        Path(video).rename(self.dir / "pindah.mp4")
+        project = pj.open_project(self.folder)
+        self.assertEqual(pj.source_status(project), {"V01": pj.MISSING})
+        with self.assertRaises(ValidationError):
+            pj.relink(project, "V01", self.b)
+        project = self.save(project, pj.relink(project, "V01", self.dir / "pindah.mp4"))
+        self.assertEqual(pj.source_status(project), {"V01": pj.OK})
+        self.assertTrue(sb.is_approved(project.board, {}))
+        with self.assertRaises(ValidationError):
+            pj.relink(project, "V09", self.b)
+
+    def test_changed_video(self):
+        video = self.dir / "asal.mp4"
+        shutil.copy(self.b, video)
+        project = self.new(video)
+        project = self.save(project, sb.approve(project.board, {}, "kini"))
+        shutil.copy(self.a, video)
+        self.assertEqual(pj.source_status(project), {"V01": pj.CHANGED})
+        board = pj.relink(project, "V01", video, accept_changed=True)
+        self.assertEqual((board.persetujuan, board.sumber["V01"].durasi), (None, 2))
+        # Video pengganti yang lebih pendek daripada titik potong ditolak.
+        long = self.save(project, board)
+        long = self.save(long, sb.change_shot(board, "shot-01", selesai=2))
+        with self.assertRaises(ValidationError):
+            pj.relink(long, "V01", self.b, accept_changed=True)
+
+    def test_project_folder_can_move_with_videos(self):
+        base = self.dir / "semua"
+        base.mkdir()
+        shutil.copy(self.a, base)
+        pj.create_project(base / "proyek", "uji", [base / self.a.name])
+        base.rename(self.dir / "baru")
+        moved = pj.open_project(self.dir / "baru" / "proyek")
+        self.assertEqual(moved.board.sumber["V01"].lokasi, "../klip2.mp4")
+        self.assertEqual(pj.source_status(moved), {"V01": pj.OK})
+
+    def test_location_on_another_drive_is_absolute(self):
+        with mock.patch("os.path.relpath", side_effect=ValueError):
+            self.assertEqual(pj.to_location(self.dir, self.a), self.a.as_posix())
+
+    def test_add_video(self):
+        project = self.new(self.a)
+        board = pj.add_video(project, self.b, 0.2, 0.8, position=1)
+        self.assertEqual([shot.sumber for shot in board.shots], ["V02", "V01"])
+        board = pj.add_video(project, self.a)
+        self.assertEqual([shot.sumber for shot in board.shots], ["V01", "V01"])
+
+    def test_fingerprint(self):
+        file = self.dir / "besar"
+        for size in (10, 5 * 1024 * 1024):
+            data = bytearray(size)
+            file.write_bytes(data)
+            prints = {pj.fingerprint(file)}
+            for position in (0, size // 2, size - 1):
+                data[position] ^= 1
+                file.write_bytes(data)
+                prints.add(pj.fingerprint(file))
+            self.assertEqual(len(prints), 4)
+        with self.assertRaises(EditorError):
+            pj.fingerprint(self.dir / "hilang")
+
+    def test_duration_is_where_the_picture_ends(self):
+        for name in ("panjang.mp4", "panjang.mkv"):
+            video = make_video(self.dir / name, duration=1, sound=2)
+            with self.subTest(name):
+                self.assertAlmostEqual(pj.inspect_video(video).duration, 1, delta=0.03)
+
+    def test_inspect_video_reads_hdr(self):
+        hdr = make_video(self.dir / "hdr.mp4", duration=1, extra=(
+            "-x264-params", "colorprim=bt2020:transfer=arib-std-b67:colormatrix=bt2020nc"))
+        self.assertTrue(pj.inspect_video(hdr).is_hdr)
+        self.assertFalse(pj.inspect_video(self.a).is_hdr)
+
+    def test_default_rate_is_rounded_to_common_rate(self):
+        info = pj.inspect_video(self.a)
+        for fps, expected in ((59.97, 59.94), (30.01, 30), (15, 15), (240, 30), (0, 30)):
+            with self.subTest(fps):
+                self.assertEqual(pj._default_settings(replace(info, fps=fps)).fps, expected)
+
+    def test_assets(self):
+        lut = self.dir / "gaya.cube"
+        lut.write_text(IDENTITY_LUT)
+        location = pj.to_location(self.folder, lut)
+        project = self.new(warna=sb.ColorChoice("netral", location))
+        self.assertEqual(pj.assets_of(project), {"lut": lut})
+        before = pj.asset_prints(project)
+        lut.write_text(IDENTITY_LUT + "\n")
+        self.assertNotEqual(pj.asset_prints(project), before)
+        lut.unlink()
+        with self.assertRaises(ValidationError):
+            pj.assets_of(project)
+
+
+def pixel(path, at, x, y):
+    """Warna RGB satu titik."""
+    raw = ffmpeg_raw("-ss", at, "-i", path, "-frames:v", 1, "-vf",
+                     f"scale=in_color_matrix=bt709,format=rgb24,crop=4:4:{x}:{y}",
+                     "-f", "rawvideo", "-")
+    return tuple(raw[:3])
+
+
+def samples(path):
+    """Audio mono 48 kHz."""
+    raw = ffmpeg_raw("-i", path, "-vn", "-ac", 1, "-ar", 48000, "-f", "s16le", "-")
+    return array.array("h", raw)
+
+
+def level(path, start, end):
+    part = samples(path)[int(start * 48000):int(end * 48000)]
+    return sum(map(abs, part)) / len(part)
+
+
+def ssim(first, second):
+    result = subprocess.run(
+        ["ffmpeg", "-hide_banner", "-nostdin", "-i", str(first), "-i", str(second),
+         "-filter_complex", "[0:v]settb=1/90000,setpts=N*3000[a];"
+         "[1:v]settb=1/90000,setpts=N*3000[b];[a][b]ssim", "-f", "null", "-"],
+        check=True, capture_output=True, text=True,
+    )
+    return float(re.search(r"All:([\d.]+)", result.stderr)[1])
+
+
+def solid(path, color, size="320x240", extra=(), pixels="yuv420p", **options):
+    """Video satu warna, dengan nada bila tone diisi."""
+    args = ["-f", "lavfi", "-i", f"color={color}:s={size}:r=25:d=1"]
+    ffmpeg_raw(*args, "-vf", options.get("vf", "null"), "-c:v", "libx264", "-preset",
+               "ultrafast", "-crf", 5, "-pix_fmt", pixels, *extra, path)
+    return path
+
+
+class RenderTestCase(DirectorTestCase):
+    def setUp(self):
+        super().setUp()
+        self.out = self.dir / "hasil.mp4"
+        self.log = []
+
+    def render(self, project, out=None, overwrite=True):
+        board = sb.approve(project.board, pj.asset_prints(project), "kini")
+        project = self.save(project, board)
+        tl.render_final(project, out or self.out, overwrite, self.log.append)
+        return project
+
+    def rendered(self):
+        """ID klip yang benar-benar dirender, bukan dari cache."""
+        found = [match[1] for line in self.log if (match := re.search(r"\((.+)\): merender", line))]
+        self.log.clear()
+        return found
+
+    def assert_color(self, actual, expected, delta=12):
+        for one, other in zip(actual, expected, strict=True):
+            self.assertAlmostEqual(one, other, delta=delta, msg=f"{actual} != {expected}")
+
+
+class TimelineTests(RenderTestCase):
+    def test_render_matches_storyboard(self):
+        """Jumlah frame, durasi, ukuran, dan isi tiap klip sesuai susunan."""
+        project = self.new(target_lufs=None)
+        board = sb.change_shot(project.board, "shot-01", mulai=0.5, selesai=1.3)
+        project = self.render(self.save(project, sb.move_shot(board, "shot-02", 1)))
+        tl.verify_video(self.out, 45, Fraction(25))
+        info = ffmpeg.probe(self.out)
+        self.assertEqual((info.width, info.height, info.fps), (320, 240, 25))
+        self.assertAlmostEqual(info.duration, 1.8, delta=0.03)
+        direct = self.dir / "acuan.mp4"
+        ffmpeg_raw("-i", self.a, "-vf", f"trim=start_frame=12:end_frame=32,setpts=PTS-STARTPTS,{TO_BT709}",
+                   "-an", "-c:v", "libx264", "-qp", 0, direct)
+        joined = self.dir / "klip.mp4"
+        ffmpeg_raw("-i", self.out, "-vf", "trim=start_frame=25,setpts=PTS-STARTPTS",
+                   "-an", "-c:v", "libx264", "-qp", 0, joined)
+        self.assertGreater(ssim(joined, direct), 0.97)
+
+    def test_cut_between_frames_does_not_stutter(self):
+        """Titik potong di tengah frame tidak menampilkan frame yang sama dua kali."""
+        for name in ("a.mp4", "a.ts"):
+            clip = make_video(self.dir / name, duration=3)
+            self.folder = self.dir / name.replace(".", "-")
+            project = self.new(clip, target_lufs=None)
+            for start in (0, 0.01, 0.5, 0.51, 0.53, 1.015):
+                with self.subTest(name, start=start):
+                    project = self.save(project, sb.change_shot(
+                        project.board, "shot-01", mulai=start, selesai=start + 0.8))
+                    project = self.render(project)
+                    self.assertEqual(len(set(tl.verify_video(self.out, 20, Fraction(25)))), 20)
+
+    def test_quality_equals_single_direct_render(self):
+        """SSIM paling banyak 0,002 di bawah satu render langsung bersetelan sama."""
+        self.render(self.new(self.a, self.a, target_lufs=None))
+        graph = f"[0:v][1:v]concat=n=2:v=1:a=0,{TO_BT709}"
+        source, direct = self.dir / "acuan.mkv", self.dir / "langsung.mp4"
+        ffmpeg_raw("-i", self.a, "-i", self.a, "-filter_complex", graph, "-c:v", "libx264",
+                   "-qp", 0, source)
+        ffmpeg_raw("-i", self.a, "-i", self.a, "-filter_complex", graph,
+                   *ffmpeg.VIDEO_CODEC_ARGS, direct)
+        self.assertGreaterEqual(ssim(self.out, source), ssim(direct, source) - 0.002)
+
+    def test_sources_never_change(self):
+        before = self.a.read_bytes(), self.b.read_bytes()
+        self.render(self.new())
+        self.assertEqual((self.a.read_bytes(), self.b.read_bytes()), before)
+
+    def test_mixed_rates_and_formats(self):
+        """Fps pecahan, audio hilang, audio terlambat, file tanpa indeks, dan rotasi."""
+        silent = make_video(self.dir / "bisu.mp4", fps=15, duration=1, tone=None)
+        stream = make_video(self.dir / "siaran.ts", duration=2, extra=("-g", 50))
+        rotated = self.dir / "putar.mp4"
+        ffmpeg_raw("-display_rotation", 90, "-i", self.a, "-t", 1, "-c", "copy", rotated)
+        project = self.new(self.a, silent, stream, rotated, fps=29.97)
+        project = self.save(project, sb.change_shot(project.board, "shot-03", mulai=0.7))
+        for suffix in (".mp4", ".mov", ".mkv"):
+            with self.subTest(suffix):
+                out = self.dir / f"hasil{suffix}"
+                project = self.render(project, out)
+                frames = sum(project.board.frame_counts())
+                tl.verify_video(out, frames, Fraction(30000, 1001))
+
+    def test_audio_stays_in_sync(self):
+        """Bunyi dan kilat yang bersamaan di sumber tetap bersamaan di hasil."""
+        clip = self.dir / "klik.mp4"
+        ffmpeg_raw("-f", "lavfi", "-i", "color=black:s=320x240:r=25:d=3",
+                   "-f", "lavfi", "-i", "aevalsrc='0.02*sin(2*PI*200*t)+0.8*between(t,2,2.004)'"
+                   ":s=48000:d=3", "-vf", "drawbox=c=white:t=fill:enable='between(n,50,52)'",
+                   "-pix_fmt", "yuv420p", "-c:v", "libx264", clip)
+        self.render(self.new(clip, clip, clip))
+        sound = samples(self.out)
+        raw = ffmpeg_raw("-i", self.out, "-vf", "scale=1:1,format=gray", "-f", "rawvideo", "-")
+        flashes = [i for i in range(1, len(raw)) if raw[i] > 128 >= raw[i - 1]]
+        self.assertEqual(flashes, [50, 125, 200])
+        for index in flashes:
+            first = int((index / 25 - 0.5) * 48000)
+            window = sound[first:first + 48000]
+            peak = max(range(len(window)), key=lambda i: abs(window[i]))
+            self.assertAlmostEqual((first + peak) / 48000, index / 25, delta=0.02)
+
+    def test_volume_and_mute(self):
+        project = self.new(self.a, self.a, self.a, target_lufs=None)
+        board = sb.change_shot(project.board, "shot-02", volume_db=-20)
+        self.render(self.save(project, sb.change_shot(board, "shot-03", bisu=True)))
+        normal = level(self.out, 0.5, 1.5)
+        self.assertAlmostEqual(level(self.out, 2.5, 3.5) / normal, 0.1, delta=0.01)
+        self.assertLess(level(self.out, 4.5, 5.5), 2)
+
+    def test_music_loops_and_loudness_is_normalized(self):
+        music = self.dir / "musik.wav"
+        ffmpeg_raw("-f", "lavfi", "-i", "sine=f=880:d=0.4", music)
+        silent = make_video(self.dir / "bisu.mp4", tone=None, duration=4)
+        project = self.new(silent, musik=sb.Music(pj.to_location(self.folder, music), 0.5),
+                           target_lufs=None)
+        self.render(project)
+        self.assertGreater(level(self.out, 3.2, 3.8), 500)
+        self.render(self.save(project := pj.open_project(self.folder), sb.change_settings(
+            project.board, target_lufs=-20.0)))
+        report = subprocess.run(
+            ["ffmpeg", "-hide_banner", "-nostdin", "-i", str(self.out), "-af", "ebur128",
+             "-f", "null", "-"], capture_output=True, text=True, check=True).stderr
+        loudness = float(re.findall(r"I:\s+(-[\d.]+) LUFS", report)[-1])
+        self.assertAlmostEqual(loudness, -20, delta=1.5)
+
+    def test_all_silent_project(self):
+        silent = make_video(self.dir / "bisu.mp4", tone=None, duration=1)
+        self.render(self.new(silent))
+        self.assertEqual(level(self.out, 0, 0.9), 0)
+
+    def test_frame_modes(self):
+        tall = solid(self.dir / "tegak.mp4", "red", "120x240")
+        for mode, edge in (("tepi-hitam", (0, 0, 0)), ("tepi-buram", (253, 0, 0)),
+                           ("penuh", (253, 0, 0))):
+            with self.subTest(mode):
+                self.folder = self.dir / mode
+                self.render(self.new(tall, lebar=320, tinggi=240, bingkai=mode))
+                self.assert_color(pixel(self.out, 0.5, 10, 120), edge)
+                self.assert_color(pixel(self.out, 0.5, 160, 120), (253, 0, 0))
+
+    def test_colors_stay_true(self):
+        """Warna tidak bergeser oleh konversi ruang warna dan LUT netral."""
+        lut = self.dir / "netral.cube"
+        lut.write_text(IDENTITY_LUT)
+        orange = (200, 120, 40)
+        for name, matrix, size in (("sd", "smpte170m", "320x240"), ("hd", "bt709", "1280x720"),
+                                   ("hd-tanpa-label", None, "1280x720")):
+            tags = ("-colorspace", matrix) if matrix else ()
+            clip = solid(self.dir / f"{name}.mp4", "0xC87828", size, tags, vf=(
+                f"scale=out_color_matrix={'bt601' if matrix == 'smpte170m' else 'bt709'}"
+                ":out_range=tv,format=yuv420p"))
+            for location in (None, pj.to_location(self.dir / "p", lut)):
+                with self.subTest(name, lut=location):
+                    self.folder = self.dir / f"{name}{bool(location)}"
+                    self.render(self.new(clip, warna=sb.ColorChoice("netral", location)))
+                    self.assert_color(pixel(self.out, 0.5, 100, 100), orange, delta=5)
+
+    def test_color_preset(self):
+        clip = solid(self.dir / "abu.mp4", "0xC87828")
+        self.render(self.new(clip, warna=sb.ColorChoice("hitam-putih")))
+        red, green, blue = pixel(self.out, 0.5, 100, 100)
+        self.assertLess(max(red, green, blue) - min(red, green, blue), 6)
+        self.render(self.save(project := pj.open_project(self.folder), sb.change_settings(
+            project.board, warna=sb.ColorChoice("hangat"))))
+        warm = pixel(self.out, 0.5, 100, 100)
+        self.assertGreater(warm[0] - warm[2], 160)
+
+    def test_subtitle_follows_final_timeline(self):
+        black = solid(self.dir / "hitam.mp4", "black")
+        text = self.dir / "teks, 'uji'.srt"
+        text.write_text("1\n00:00:01,200 --> 00:00:01,800\nHALO\n", "utf-8")
+        self.render(self.new(black, black, subtitle=pj.to_location(self.folder, text)))
+        raw = ffmpeg_raw("-i", self.out, "-vf", "format=gray", "-f", "rawvideo", "-")
+        size = 320 * 240
+        visible = [i for i in range(50) if max(raw[i * size:(i + 1) * size]) > 150]
+        self.assertEqual(visible, list(range(30, 45)))
+
+    def test_fades(self):
+        white = solid(self.dir / "putih.mp4", "white")
+        self.render(self.new(white, white, fade_awal=0.4, fade_akhir=0.4))
+        light = [pixel(self.out, at, 100, 100)[0] for at in (0, 0.2, 0.6, 1.0, 1.4, 1.8, 1.96)]
+        self.assertLess(light[0], 20)
+        self.assertTrue(80 < light[1] < 180 and 80 < light[5] < 180, light)
+        self.assertGreater(min(light[2:5]), 240)
+        self.assertLess(light[6], 60)
+
+    def test_hdr_becomes_sdr(self):
+        if not tl._has_filter("zscale"):
+            self.skipTest("FFmpeg tanpa zscale")
+        hdr = solid(self.dir / "hdr.mp4", "gray", pixels="yuv420p10le", extra=(
+            "-x264-params", "colorprim=bt2020:transfer=arib-std-b67:colormatrix=bt2020nc"))
+        project = self.new(hdr)
+        self.render(project)
+        stream = pj.ffprobe_json(self.out, "-show_streams")["streams"][0]
+        self.assertEqual((stream["pix_fmt"], stream["color_transfer"]), ("yuv420p", "bt709"))
+        red, green, blue = pixel(self.out, 0.5, 100, 100)
+        self.assertTrue(40 < red < 230 and max(red, green, blue) - min(red, green, blue) < 8)
+        with mock.patch.object(tl, "_has_filter", return_value=False):
+            with self.assertRaisesRegex(ValidationError, "zscale"):
+                tl.check_project(project)
+
+    def test_reorder_does_not_encode_picture_again(self):
+        project = self.render(self.new())
+        self.assertEqual(self.rendered(), ["shot-01", "shot-02"])
+        project = self.render(self.save(project, sb.move_shot(project.board, "shot-01", 2)))
+        self.assertEqual(self.rendered(), [])
+        project = self.render(self.save(project, sb.change_shot(project.board, "shot-02", selesai=0.6)))
+        self.assertEqual(self.rendered(), ["shot-02"])
+        project = self.render(self.save(project, sb.change_settings(project.board, fade_akhir=0.2)))
+        self.assertEqual(self.rendered(), ["shot-01"])
+        self.render(self.save(project, sb.change_settings(project.board, target_lufs=-16.0)))
+        self.assertEqual(self.rendered(), [])
+
+    def test_damaged_cache_is_rendered_again(self):
+        project = self.render(self.new())
+        self.rendered()
+        for segment in project.cache.glob("*.mov"):
+            data = bytearray(segment.read_bytes())
+            data[len(data) // 2] ^= 255
+            segment.write_bytes(data)
+        self.render(project)
+        self.assertEqual(len(self.rendered()), 2)
+
+    def test_render_needs_approval(self):
+        project = self.new()
+        with self.assertRaisesRegex(ValidationError, "disetujui"):
+            tl.render_final(project, self.out)
+        project = self.save(project, sb.approve(project.board, {}, "kini"))
+        project = self.save(project, sb.change_shot(project.board, "shot-01", mulai=0.5))
+        with self.assertRaisesRegex(ValidationError, "disetujui"):
+            tl.render_final(project, self.out)
+        self.assertFalse(self.out.exists())
+
+    def test_output_is_protected(self):
+        project = self.new()
+        project = self.save(project, sb.approve(project.board, {}, "kini"))
+        self.out.write_text("lama")
+        with self.assertRaises(ValidationError):
+            tl.render_final(project, self.out)
+        with self.assertRaises(ValidationError):
+            tl.render_final(project, self.a, overwrite=True)
+        self.assertEqual(self.out.read_text(), "lama")
+
+    def test_check_project_reports_problems(self):
+        video = Path(shutil.copy(self.a, self.dir / "asal.mp4"))
+        project = self.new(video)
+        tl.check_project(project)
+        empty = replace(project, board=sb.remove_shot(project.board, "shot-01"))
+        lost = replace(project, board=sb.change_settings(project.board, subtitle="hilang.srt"))
+        for broken in (empty, lost):
+            with self.assertRaises(ValidationError):
+                tl.check_project(broken)
+        video.unlink()
+        with self.assertRaisesRegex(ValidationError, "V01 hilang"):
+            tl.check_project(project)
+
+    def test_preview_is_small_and_separate(self):
+        big = make_video(self.dir / "besar.mp4", "1280x720", 1)
+        project = self.new(big)
+        out = tl.render_preview(project, self.log.append)
+        info = ffmpeg.probe(out)
+        self.assertEqual((out.name, info.width, info.height), ("pratinjau.mp4", 960, 540))
+        self.rendered()
+        self.render(project)
+        self.assertEqual(self.rendered(), ["shot-01"])
+        self.assertEqual(ffmpeg.probe(self.out).height, 720)
+
+    def test_clean_cache_keeps_foreign_files(self):
+        project = self.render(self.new(self.a))
+        own = project.cache / "catatan.txt"
+        own.write_text("milik pengguna")
+        self.assertGreater(tl.clean_cache(project), 0)
+        self.assertEqual(list(project.cache.iterdir()), [own])
+        own.unlink()
+        self.assertEqual(tl.clean_cache(project), 0)
+        self.assertFalse(project.cache.exists())
+        self.assertEqual(tl.clean_cache(project), 0)
+        self.assertTrue(self.out.exists())
+
+    def test_disk_space_is_checked_first(self):
+        project = self.new()
+        usage = shutil.disk_usage(self.dir)._replace(free=1000)
+        with mock.patch("shutil.disk_usage", return_value=usage):
+            with self.assertRaisesRegex(EditorError, "Ruang disk"):
+                self.render(project)
+        self.assertFalse(self.out.exists())
+
+
+class FailureTests(RenderTestCase):
+    """Render yang gagal tidak merusak proyek, hasil lama, atau folder."""
+
+    def setUp(self):
+        super().setUp()
+        self.project = self.render(self.new())
+        self.before = self.snapshot()
+
+    def snapshot(self):
+        return {
+            path: path.read_bytes()
+            for path in (self.out, self.folder / pj.PROJECT_FILE)
+        }
+
+    def assert_nothing_broken(self):
+        self.assertEqual(self.snapshot(), self.before)
+        leftovers = [p for p in self.dir.rglob(".*")]
+        self.assertEqual(leftovers, [])
+
+    def retry(self):
+        tl.render_final(self.project, self.out, True, self.log.append)
+
+    def test_join_fails(self):
+        with mock.patch.object(tl, "_mix_filters", return_value="tidakada[audio]"):
+            with self.assertRaises(FFmpegError):
+                self.retry()
+        self.assert_nothing_broken()
+
+    def test_stopped_by_user(self):
+        for target in ("ffmpeg.render", "verify_video"):
+            with self.subTest(target), mock.patch(f"director.timeline.{target}",
+                                                  side_effect=KeyboardInterrupt):
+                with self.assertRaises(KeyboardInterrupt):
+                    self.retry()
+            self.assert_nothing_broken()
+
+    def test_result_that_differs_from_segments_is_rejected(self):
+        real = tl._load_segment
+        def altered(cache, key):
+            segment = real(cache, key)
+            return replace(segment, hashes=["0x0", *segment.hashes[1:]])
+        with mock.patch.object(tl, "_load_segment", altered):
+            with self.assertRaisesRegex(FFmpegError, "tidak sama"):
+                self.retry()
+        self.assert_nothing_broken()
+
+    def test_damaged_source_is_rejected(self):
+        """FFmpeg melaporkan sukses untuk file ini, tetapi sebagian gambarnya hilang."""
+        good = make_video(self.dir / "utuh.mp4", "640x360", 4, 30, extra=("-crf", 5))
+        data = bytearray(good.read_bytes())
+        middle = len(data) // 2
+        data[middle:middle + 20000] = bytes(i * 37 % 256 for i in range(20000))
+        broken = self.dir / "rusak.mp4"
+        broken.write_bytes(data)
+        self.folder = self.dir / "proyek2"
+        out = self.dir / "lain.mp4"
+        project = self.new(broken)
+        with self.assertRaises(FFmpegError):
+            self.render(project, out)
+        self.assertFalse(out.exists())
+        self.assertEqual(list(project.cache.glob("*")), [])
+
+
+class VerifyTests(DirectorTestCase):
+    """Pemeriksa menolak video cacat yang oleh FFmpeg dianggap sah."""
+
+    def check(self, frames=50, rate=25, *args):
+        out = self.dir / "uji.mp4"
+        ffmpeg_raw("-i", self.a, *args, "-pix_fmt", "yuv420p", out)
+        return tl.verify_video(out, frames, Fraction(rate))
+
+    def test_good_video(self):
+        self.assertEqual(len(set(self.check())), 50)
+
+    def test_missing_frame(self):
+        with self.assertRaisesRegex(FFmpegError, "jumlah frame 40"):
+            self.check(50, 25, "-vf", "select='not(between(n,20,29))'", "-fps_mode", "passthrough")
+
+    def test_gap_between_frames(self):
+        with self.assertRaisesRegex(FFmpegError, "tayang di"):
+            self.check(40, 25, "-vf", "select='not(between(n,20,29))'", "-fps_mode", "passthrough")
+
+    def test_short_audio(self):
+        with self.assertRaisesRegex(FFmpegError, "panjang audio"):
+            self.check(50, 25, "-af", "atrim=end=1.8")
+
+    def test_gap_inside_audio(self):
+        with self.assertRaisesRegex(FFmpegError, "jeda"):
+            self.check(50, 25, "-af", "aselect='not(between(t,0.8,1.2))'")
+
+    def test_truncated_file(self):
+        out = self.dir / "potong.mkv"
+        ffmpeg_raw("-i", self.a, "-c", "copy", out)
+        out.write_bytes(out.read_bytes()[:-out.stat().st_size // 3])
+        with self.assertRaises(FFmpegError):
+            tl.verify_video(out, 50, Fraction(25))
+
+
+# Memutus semua jalur jaringan di dalam Python, lalu menjalankan studio.py.
+OFFLINE = """
+import runpy, socket, sys
+def blocked(*args, **kwargs):
+    raise SystemExit("mencoba memakai jaringan")
+socket.socket = socket.create_connection = socket.getaddrinfo = blocked
+sys.argv = ["studio.py", *sys.argv[1:]]
+runpy.run_path("studio.py", run_name="__main__")
+"""
+
+
+class CommandLineTests(RenderTestCase):
+    def run_cli(self, *args):
+        """Jalankan perintah; kembalikan (kode keluar, stdout, stderr)."""
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                code = studio.main([str(arg) for arg in args])
+            except SystemExit as stop:
+                code = stop.code
+        return code, out.getvalue(), err.getvalue()
+
+    def ok(self, *args):
+        code, out, err = self.run_cli(*args)
+        self.assertEqual(code, 0, err)
+        return out
+
+    def board(self):
+        return pj.open_project(self.folder).board
+
+    def test_whole_flow_offline_without_api_key(self):
+        """Dari new sampai render, tiap perintah di proses sendiri tanpa jaringan."""
+        env = {key: value for key, value in os.environ.items()
+               if key in ("PATH", "HOME", "TMPDIR", "SYSTEMROOT", "TEMP", "TMP")}
+        for args in (
+            ("new", self.folder, self.a, self.b), ("move", self.folder, "shot-02", 1),
+            ("trim", self.folder, "shot-01", "--selesai", "0.8"), ("preview", self.folder),
+            ("approve", self.folder), ("render", self.folder, "-o", self.out),
+            ("show", self.folder),
+        ):
+            result = subprocess.run([sys.executable, "-c", OFFLINE, *map(str, args)], cwd=ROOT,
+                                    env=env, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("disetujui 20", result.stdout)
+        tl.verify_video(self.out, 45, Fraction(25))
+
+    def test_no_network_or_new_packages_in_code(self):
+        allowed = {"__future__", "argparse", "collections", "contextlib", "dataclasses",
+                   "datetime", "director", "editor", "fractions", "hashlib", "json", "main",
+                   "math", "os", "pathlib", "re", "shutil", "sys", "tempfile", "typing", "uuid"}
+        for file in (ROOT / "studio.py", *(ROOT / "director").glob("*.py")):
+            names = re.findall(r"^\s*(?:from|import) (\w+)", file.read_text("utf-8"), re.M)
+            self.assertLessEqual(set(names), allowed, file.name)
+
+    def test_edit_commands(self):
+        out = self.ok("new", self.folder, self.shared, "--nama", "liburan")
+        self.assertIn("liburan", out)
+        self.ok("add", self.folder, self.a, "--mulai", "00:01", "--selesai", 1.5, "--urutan", 1)
+        self.ok("add", self.folder, "V02")
+        self.assertEqual(order(self.board()), ["shot-03", "shot-01", "shot-02", "shot-04"])
+        self.ok("move", self.folder, "shot-03", 2)
+        self.ok("remove", self.folder, "shot-04")
+        self.ok("trim", self.folder, "shot-01", "--mulai", 0.4)
+        self.assertEqual(order(self.board()), ["shot-01", "shot-03", "shot-02"])
+        self.assertEqual(self.board().shots[0].mulai, 0.4)
+        self.assertIn("0.4 - 2 dtk", self.ok("show", self.folder))
+
+    def test_set_command(self):
+        self.ok("new", self.folder, self.a)
+        lut, text = self.dir / "gaya.cube", self.dir / "teks.srt"
+        lut.write_text(IDENTITY_LUT)
+        text.write_text(SRT)
+        self.ok("set", self.folder, "--ukuran", "240x320", "--fps", 30, "--bingkai", "penuh",
+                "--warna", "hangat", "--lut", lut, "--musik", self.b, "--volume-musik", 0.5,
+                "--subtitle", text, "--lufs", "-16", "--fade-awal", 0.1, "--fade-akhir", 0.2,
+                "--klip", "shot-01", "--volume", "-5", "--bisu", "ya", "--catatan", "pembuka")
+        board = self.board()
+        settings = board.pengaturan
+        self.assertEqual((settings.lebar, settings.tinggi, settings.fps), (240, 320, 30))
+        self.assertEqual(settings.warna, sb.ColorChoice("hangat", "../gaya.cube"))
+        self.assertEqual(settings.musik.volume, 0.5)
+        self.assertEqual((settings.subtitle, settings.target_lufs), ("../teks.srt", -16))
+        shot = board.shots[0]
+        self.assertEqual((shot.volume_db, shot.bisu, shot.catatan), (-5, True, "pembuka"))
+        self.ok("set", self.folder, "--lut", "tidak", "--musik", "tidak", "--subtitle", "tidak",
+                "--lufs", "tidak", "--klip", "shot-01", "--bisu", "tidak")
+        settings = self.board().pengaturan
+        self.assertEqual((settings.warna.lut, settings.musik.file, settings.subtitle,
+                          settings.target_lufs), (None, None, None, None))
+        self.assertEqual((settings.warna.preset, self.board().shots[0].bisu), ("hangat", False))
+
+    def test_bad_input_changes_nothing(self):
+        self.ok("new", self.folder, self.a)
+        before = (self.folder / pj.PROJECT_FILE).read_bytes()
+        silent = make_video(self.dir / "bisu.mp4", duration=1, tone=None)
+        for args in (
+            ("set", self.folder), ("set", self.folder, "--ukuran", "besar"),
+            ("set", self.folder, "--fps", 999), ("set", self.folder, "--lufs", "x"),
+            ("set", self.folder, "--musik", silent), ("set", self.folder, "--lut", self.a),
+            ("set", self.folder, "--volume", 3), ("set", self.folder, "--klip", "shot-01"),
+            ("trim", self.folder, "shot-01"), ("trim", self.folder, "shot-01", "--mulai", 9),
+            ("move", self.folder, "shot-09", 1), ("add", self.folder, "hilang.mp4"),
+            ("new", self.folder, self.a), ("render", self.folder, "-o", self.out),
+        ):
+            with self.subTest(args[0], options=args[2:]):
+                code, _, err = self.run_cli(*args)
+                self.assertEqual(code, 1)
+                self.assertTrue(err.startswith("Error: "), err)
+        self.assertEqual(self.run_cli("set", self.folder, "--fps", "abc")[0], 2)
+        self.assertEqual((self.folder / pj.PROJECT_FILE).read_bytes(), before)
+        self.assertFalse(self.out.exists())
+
+    def test_relink_check_and_clean(self):
+        video = Path(shutil.copy(self.a, self.dir / "asal.mp4"))
+        self.ok("new", self.folder, video)
+        self.ok("approve", self.folder)
+        moved = video.rename(self.dir / "baru.mp4")
+        out = self.ok("show", self.folder)
+        self.assertIn("[HILANG]", out)
+        self.assertIn("tidak berlaku lagi", out)
+        self.assertEqual(self.run_cli("check", self.folder)[0], 1)
+        self.assertEqual(self.run_cli("relink", self.folder, "V01", self.b)[0], 1)
+        self.assertIn("disetujui 20", self.ok("relink", self.folder, "V01", moved))
+        self.ok("check", self.folder)
+        self.ok("render", self.folder)
+        self.assertTrue((self.folder / "hasil.mp4").is_file())
+        self.assertIn("MB", self.ok("clean", self.folder))
+        self.assertFalse((self.folder / "cache").exists())
+
+    @unittest.skipIf(os.name == "nt", "sinyal POSIX")
+    def test_stop_signals_clean_up(self):
+        """Render sungguhan yang dihentikan tidak merusak apa pun."""
+        big = make_video(self.dir / "besar.mp4", "1920x1080", 8, 30, extra=("-g", 30))
+        project = self.new(big)
+        self.save(project, sb.approve(project.board, {}, "kini"))
+        before = (self.folder / pj.PROJECT_FILE).read_bytes()
+        self.out.write_text("lama")
+        for number, expected in ((signal.SIGINT, 130), (signal.SIGTERM, 143)):
+            with self.subTest(number):
+                process = subprocess.Popen(
+                    [sys.executable, "studio.py", "render", str(self.folder), "-o", str(self.out),
+                     "--overwrite"], cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    # Shell bisa mewariskan SIGINT yang diabaikan ke proses latar.
+                    preexec_fn=lambda: signal.signal(signal.SIGINT, signal.default_int_handler),
+                )
+                deadline = time.monotonic() + 20
+                while not list(self.folder.glob("cache/.*")) and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                process.send_signal(number)
+                process.communicate(timeout=20)
+                self.assertEqual(process.returncode, expected)
+                self.assertEqual(self.out.read_text(), "lama")
+                self.assertEqual((self.folder / pj.PROJECT_FILE).read_bytes(), before)
+                self.assertEqual(list(self.folder.glob("cache/*")), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

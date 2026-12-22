@@ -1,0 +1,306 @@
+"""Editor proyek lewat terminal: susun klip, lihat pratinjau, setujui, render."""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from collections.abc import Sequence
+from dataclasses import replace
+from datetime import datetime
+from pathlib import Path
+
+from director import __version__, timeline
+from director import project as pj
+from director import storyboard as sb
+from editor import ffmpeg
+from editor.color import PRESETS
+from editor.errors import EditorError, ValidationError
+from editor.validation import check_input_file, parse_time
+from main import Stopped, handle_stop_signals
+
+NONE = "tidak"  # nilai untuk mematikan musik, LUT, subtitle, atau normalisasi
+
+
+def report(message: str) -> None:
+    print(message, flush=True)
+
+
+def run_new(args: argparse.Namespace) -> None:
+    name = args.nama or Path(args.proyek).expanduser().resolve().name
+    project, warnings = pj.create_project(args.proyek, name, args.video)
+    for warning in warnings:
+        print(f"Peringatan: {warning}", file=sys.stderr)
+    show(project)
+
+
+def run_show(args: argparse.Namespace) -> None:
+    show(pj.open_project(args.proyek))
+
+
+def run_add(args: argparse.Namespace) -> None:
+    project = pj.open_project(args.proyek)
+    start = parse_time(args.mulai)
+    end = None if args.selesai is None else parse_time(args.selesai)
+    if args.video in project.board.sumber:
+        board = sb.add_shot(project.board, args.video, start, end, args.urutan)
+    else:
+        board = pj.add_video(project, args.video, start, end, args.urutan)
+    show(pj.save_project(project, board))
+
+
+def run_remove(args: argparse.Namespace) -> None:
+    project = pj.open_project(args.proyek)
+    show(pj.save_project(project, sb.remove_shot(project.board, args.klip)))
+
+
+def run_move(args: argparse.Namespace) -> None:
+    project = pj.open_project(args.proyek)
+    show(pj.save_project(project, sb.move_shot(project.board, args.klip, args.urutan)))
+
+
+def run_trim(args: argparse.Namespace) -> None:
+    changes = {
+        name: parse_time(value)
+        for name, value in (("mulai", args.mulai), ("selesai", args.selesai))
+        if value is not None
+    }
+    if not changes:
+        raise ValidationError("Isi --mulai, --selesai, atau keduanya.")
+    project = pj.open_project(args.proyek)
+    show(pj.save_project(project, sb.change_shot(project.board, args.klip, **changes)))
+
+
+def run_set(args: argparse.Namespace) -> None:
+    project = pj.open_project(args.proyek)
+    board = project.board
+    shot_changes = {
+        name: value
+        for name, value in (
+            ("volume_db", args.volume), ("catatan", args.catatan),
+            ("bisu", None if args.bisu is None else args.bisu == "ya"),
+        )
+        if value is not None
+    }
+    if bool(shot_changes) != (args.klip is not None):
+        raise ValidationError("--klip dipakai bersama --volume, --bisu, atau --catatan.")
+    if shot_changes:
+        board = sb.change_shot(board, args.klip, **shot_changes)
+    changes = _settings_changes(project, args)
+    if not changes and not shot_changes:
+        raise ValidationError("Tidak ada pengaturan yang diubah. Lihat: studio.py set --help")
+    show(pj.save_project(project, sb.change_settings(board, **changes)))
+
+
+def _settings_changes(project: pj.Project, args: argparse.Namespace) -> dict[str, object]:
+    settings = project.board.pengaturan
+    changes: dict[str, object] = {
+        name: getattr(args, name)
+        for name in ("fps", "bingkai", "fade_awal", "fade_akhir")
+        if getattr(args, name) is not None
+    }
+    if args.ukuran is not None:
+        width, _, height = args.ukuran.lower().partition("x")
+        if not (width.isdecimal() and height.isdecimal()):
+            raise ValidationError(f"Ukuran tidak valid: {args.ukuran} (contoh: 1080x1920)")
+        changes.update(lebar=int(width), tinggi=int(height))
+    if args.lufs is not None:
+        try:
+            changes["target_lufs"] = None if args.lufs == NONE else float(args.lufs)
+        except ValueError:
+            raise ValidationError(f"Target LUFS harus angka atau '{NONE}'.") from None
+    if args.subtitle is not None:
+        changes["subtitle"] = _file(project, args.subtitle, pj.SUBTITLE_EXTENSIONS)
+    color, music = settings.warna, settings.musik
+    if args.warna is not None:
+        color = replace(color, preset=args.warna)
+    if args.lut is not None:
+        color = replace(color, lut=_file(project, args.lut, pj.LUT_EXTENSIONS))
+    if args.musik is not None:
+        music = replace(music, file=_file(project, args.musik))
+        if music.file is not None:
+            ffmpeg.probe_audio(project.path_of(music.file))
+    if args.volume_musik is not None:
+        music = replace(music, volume=args.volume_musik)
+    if (args.warna, args.lut) != (None, None):
+        changes["warna"] = color
+    if (args.musik, args.volume_musik) != (None, None):
+        changes["musik"] = music
+    return changes
+
+
+def _file(project: pj.Project, value: str, extensions: Sequence[str] | None = None) -> str | None:
+    if value == NONE:
+        return None
+    return pj.to_location(project.folder, check_input_file(value, extensions))
+
+
+def run_relink(args: argparse.Namespace) -> None:
+    project = pj.open_project(args.proyek)
+    board = pj.relink(project, args.sumber, args.video, args.isi_berubah)
+    show(pj.save_project(project, board))
+
+
+def run_check(args: argparse.Namespace) -> None:
+    timeline.check_project(pj.open_project(args.proyek))
+    print("Proyek siap dirender.")
+
+
+def run_preview(args: argparse.Namespace) -> Path:
+    return timeline.render_preview(pj.open_project(args.proyek), report)
+
+
+def run_approve(args: argparse.Namespace) -> None:
+    project = pj.open_project(args.proyek)
+    timeline.check_project(project)
+    time = datetime.now().astimezone().isoformat(timespec="seconds")
+    show(pj.save_project(project, sb.approve(project.board, pj.asset_prints(project), time)))
+
+
+def run_render(args: argparse.Namespace) -> Path:
+    project = pj.open_project(args.proyek)
+    output = args.output or project.folder / "hasil.mp4"
+    return timeline.render_final(project, output, args.overwrite, report)
+
+
+def run_clean(args: argparse.Namespace) -> None:
+    freed = timeline.clean_cache(pj.open_project(args.proyek))
+    print(f"Cache dibersihkan: {freed / 1e6:.1f} MB")
+
+
+def show(project: pj.Project) -> None:
+    """Tampilkan seluruh isi storyboard."""
+    board, settings = project.board, project.board.pengaturan
+    status = pj.source_status(project)
+    print(f"Proyek     : {board.nama} ({project.folder})")
+    print(f"Video      : {settings.lebar}x{settings.tinggi}, {settings.fps:g} fps, "
+          f"bingkai {settings.bingkai}")
+    print(f"Warna      : {settings.warna.preset}, LUT {settings.warna.lut or 'tidak ada'}")
+    music = settings.musik
+    print(f"Musik      : {f'{music.file} (volume {music.volume:g})' if music.file else 'tidak ada'}")
+    print(f"Subtitle   : {settings.subtitle or 'tidak ada'}")
+    loudness = "tidak" if settings.target_lufs is None else f"{settings.target_lufs:g} LUFS"
+    print(f"Normalisasi: {loudness}")
+    print(f"Fade       : awal {settings.fade_awal:g} dtk, akhir {settings.fade_akhir:g} dtk")
+    print(f"Persetujuan: {_approval_text(project, status)}")
+    print("\nSumber:")
+    for source_id, source in board.sumber.items():
+        note = "" if status[source_id] == pj.OK else f"  [{status[source_id].upper()}]"
+        print(f"  {source_id}  {source.durasi:8.3f} dtk  {source.lokasi}{note}")
+    print("\nUrutan klip:")
+    for number, shot in enumerate(board.shots, start=1):
+        extra = ["bisu"] if shot.bisu else []
+        extra += [f"{shot.volume_db:+g} dB"] if shot.volume_db else []
+        extra += [shot.catatan] if shot.catatan else []
+        print(f"  {number:2d}. {shot.id}  {shot.sumber}  {shot.mulai:g} - {shot.selesai:g} dtk "
+              f"({shot.durasi:.3f} dtk)  {', '.join(extra)}".rstrip())
+    if not board.shots:
+        print("  (kosong)")
+    print(f"\nDurasi total: {sum(board.frame_counts()) / settings.frame_rate:.3f} dtk"
+          if board.shots else "\nDurasi total: 0 dtk")
+
+
+def _approval_text(project: pj.Project, status: dict[str, str]) -> str:
+    approval = project.board.persetujuan
+    if approval is None:
+        return "belum disetujui"
+    used = {shot.sumber for shot in project.board.shots}
+    try:
+        is_valid = sb.is_approved(project.board, pj.asset_prints(project)) and all(
+            status[source_id] == pj.OK for source_id in used
+        )
+    except EditorError:  # file musik, LUT, atau subtitle hilang
+        is_valid = False
+    return f"disetujui {approval.waktu}" if is_valid else "tidak berlaku lagi, setujui ulang"
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Editor proyek video, berjalan sepenuhnya lokal")
+    parser.add_argument("--version", action="version", version=__version__)
+    commands = parser.add_subparsers(dest="command", required=True, metavar="perintah")
+
+    def add(name: str, description: str, run) -> argparse.ArgumentParser:
+        command = commands.add_parser(name, help=description, description=description)
+        command.add_argument("proyek", help="folder proyek")
+        command.set_defaults(run=run)
+        return command
+
+    new = add("new", "buat proyek dari folder atau daftar video", run_new)
+    new.add_argument("video", nargs="+", help="file video atau folder")
+    new.add_argument("--nama", help="nama proyek (default: nama folder)")
+
+    add("show", "tampilkan isi storyboard", run_show)
+
+    extra = add("add", "tambahkan klip", run_add)
+    extra.add_argument("video", help="file video, atau ID sumber seperti V01")
+    extra.add_argument("--mulai", default="0", help="titik awal, misalnya 1.5 atau 00:01:30")
+    extra.add_argument("--selesai", help="titik akhir (default: akhir video)")
+    extra.add_argument("--urutan", type=int, help="posisi mulai dari 1 (default: terakhir)")
+
+    remove = add("remove", "buang klip dari susunan", run_remove)
+    remove.add_argument("klip", help="ID klip seperti shot-01")
+
+    move = add("move", "pindahkan klip", run_move)
+    move.add_argument("klip")
+    move.add_argument("urutan", type=int, help="posisi baru, mulai dari 1")
+
+    trim = add("trim", "ubah titik potong klip", run_trim)
+    trim.add_argument("klip")
+    trim.add_argument("--mulai", help="titik awal di video sumber")
+    trim.add_argument("--selesai", help="titik akhir di video sumber")
+
+    change = add("set", "ubah pengaturan video atau satu klip", run_set)
+    change.add_argument("--ukuran", help="misalnya 1080x1920")
+    change.add_argument("--fps", type=float)
+    change.add_argument("--bingkai", choices=sb.FRAME_MODES)
+    change.add_argument("--warna", choices=PRESETS)
+    change.add_argument("--lut", help=f"file .cube, atau '{NONE}'")
+    change.add_argument("--musik", help=f"file musik, atau '{NONE}'")
+    change.add_argument("--volume-musik", type=float, help="0 sampai 2")
+    change.add_argument("--subtitle", help=f"file .srt, .vtt, .ass, .ssa, atau '{NONE}'")
+    change.add_argument("--lufs", help=f"target kenyaringan seperti -14, atau '{NONE}'")
+    change.add_argument("--fade-awal", type=float, help="detik")
+    change.add_argument("--fade-akhir", type=float, help="detik")
+    change.add_argument("--klip", help="ID klip untuk tiga pengaturan berikut")
+    change.add_argument("--volume", type=float, help="volume klip dalam dB, misalnya -5")
+    change.add_argument("--bisu", choices=("ya", "tidak"))
+    change.add_argument("--catatan")
+
+    link = add("relink", "tunjuk lokasi baru video yang dipindah", run_relink)
+    link.add_argument("sumber", help="ID sumber seperti V01")
+    link.add_argument("video", help="lokasi baru")
+    link.add_argument("--isi-berubah", action="store_true",
+                      help="terima video dengan isi berbeda; persetujuan dibatalkan")
+
+    add("check", "periksa proyek tanpa merender", run_check)
+    add("preview", "buat video pratinjau 540p", run_preview)
+    add("approve", "setujui storyboard saat ini", run_approve)
+
+    render = add("render", "buat hasil akhir dari storyboard yang disetujui", run_render)
+    render.add_argument("-o", "--output", help="file hasil (default: hasil.mp4 di folder proyek)")
+    render.add_argument("--overwrite", action="store_true", help="timpa file hasil")
+
+    add("clean", "hapus file cache proyek", run_clean)
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        result = args.run(args)
+    except EditorError as error:
+        print(f"Error: {error}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("Dibatalkan.", file=sys.stderr)
+        return 130
+    except Stopped as stopped:
+        print("Dibatalkan.", file=sys.stderr)
+        return stopped.exit_code
+    if result is not None:
+        print(f"Selesai: {result}")
+    return 0
+
+
+if __name__ == "__main__":
+    handle_stop_signals()
+    sys.exit(main())
