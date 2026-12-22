@@ -338,8 +338,13 @@ def assets_of(project: Project) -> dict[str, Path]:
 
 
 def asset_prints(project: Project) -> dict[str, str]:
-    """Sidik jari file pendukung, untuk mengunci persetujuan dan cache."""
-    return {name: fingerprint(path) for name, path in assets_of(project).items()}
+    """Sidik jari file pendukung dan caption, untuk mengunci persetujuan dan cache."""
+    from . import captions  # di sini, karena captions memakai modul ini
+
+    prints = {name: fingerprint(path) for name, path in assets_of(project).items()}
+    caption = captions.caption_print(project)
+    # Tanpa caption hasilnya sama seperti dulu, jadi persetujuan lama tetap berlaku.
+    return prints if caption is None else {**prints, "caption": caption}
 
 
 def _list_videos(videos: Iterable[PathLike]) -> list[tuple[Path, bool]]:

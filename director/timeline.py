@@ -29,6 +29,7 @@ from editor.errors import EditorError, FFmpegError, ValidationError
 from editor.ffmpeg import AUDIO_CODEC_ARGS, AUDIO_RATE, VIDEO_CODEC_ARGS
 from editor.validation import PathLike, check_output_file
 
+from . import captions
 from . import project as pj
 from . import storyboard as sb
 
@@ -68,6 +69,8 @@ class _Job:
     offset: int  # frame pertama klip ini di dalam video akhir
     fade_in: int  # dalam frame
     fade_out: int
+    caption: str | None = None  # isi file ASS klip ini
+    font: Path | None = None
 
     @property
     def is_silent(self) -> bool:
@@ -99,7 +102,13 @@ def check_project(project: pj.Project) -> None:
         subtitle._check_content(assets["subtitle"])
     if "musik" in assets:
         ffmpeg.probe_audio(assets["musik"])
-    if any(job.info.is_hdr for job in _jobs(project)) and not _has_filter("zscale"):
+    jobs = _jobs(project)
+    if any(job.caption for job in jobs) and not _has_filter("subtitles"):
+        raise ValidationError(
+            "FFmpeg di komputer ini tidak punya libass, yang dibutuhkan caption. "
+            "Pasang FFmpeg versi lengkap, atau matikan captionnya."
+        )
+    if any(job.info.is_hdr for job in jobs) and not _has_filter("zscale"):
         raise ValidationError(
             "Ada video HDR, tetapi FFmpeg di komputer ini tidak punya filter zscale "
             "untuk mengubahnya ke SDR. Pasang FFmpeg versi lengkap."
@@ -193,6 +202,7 @@ def _jobs(project: pj.Project) -> list[_Job]:
     board = project.board
     rate = board.pengaturan.frame_rate
     infos: dict[str, pj.VideoInfo] = {}
+    scripts, font = captions.make_scripts(project)
     jobs, offset = [], 0
     for index, (shot, frames) in enumerate(zip(board.shots, board.frame_counts())):
         path = project.path_of(board.sumber[shot.sumber].lokasi)
@@ -203,6 +213,7 @@ def _jobs(project: pj.Project) -> list[_Job]:
             shot, path, infos[shot.sumber], frames, offset,
             fade_in=round(board.pengaturan.fade_awal * rate) if index == 0 else 0,
             fade_out=round(board.pengaturan.fade_akhir * rate) if is_last else 0,
+            caption=scripts[index], font=font if scripts[index] else None,
         ))
         offset += frames
     return jobs
@@ -230,6 +241,11 @@ def _render_segment(
         + _sound_filters(job, rate, f"atrim=start={cut:.6f}:end={cut + length:.6f},"
                                     f"asetpts=PTS-{cut:.6f}/TB,")
     )
+    if job.caption is not None and job.font is not None:
+        fonts = workspace / "font"
+        fonts.mkdir(exist_ok=True)
+        shutil.copyfile(job.font, fonts / f"huruf{job.font.suffix.lower()}")
+        (workspace / "caption.ass").write_text(job.caption, "utf-8")
     segment = project.cache / f"{key}.mov"
     hashes = _render_checked(
         [
@@ -313,6 +329,8 @@ def _picture_filters(settings: sb.Settings, job: _Job, assets: dict[str, Path]) 
         # Waktu subtitle mengikuti video akhir, bukan klip ini.
         name = f"subtitle{assets['subtitle'].suffix.lower()}"
         parts.append(f"setpts=N+{job.offset},subtitles=filename={name},setpts=N")
+    if job.caption is not None:
+        parts.append("subtitles=filename=caption.ass:fontsdir=font")
     if job.fade_in:
         parts.append(f"fade=t=in:s=0:n={job.fade_in}")
     if job.fade_out:
@@ -456,7 +474,7 @@ def _cache_key(
     project: pj.Project, job: _Job, codec: Sequence[str], prints: dict[str, str]
 ) -> str:
     """Semua hal yang memengaruhi isi segmen. Urutan klip tidak termasuk,
-    kecuali bila ada subtitle atau fade."""
+    kecuali bila ada subtitle atau fade. Tanpa caption, kuncinya sama seperti dulu."""
     settings = project.board.pengaturan
     source = project.board.sumber[job.shot.sumber]
     data = [
@@ -467,6 +485,8 @@ def _cache_key(
         prints.get("subtitle"), job.offset if "subtitle" in prints else None,
         job.fade_in, job.fade_out,
     ]
+    if job.caption is not None and job.font is not None:
+        data += [job.caption, pj.fingerprint(job.font)]
     return hashlib.sha256(json.dumps(data).encode()).hexdigest()[:40]
 
 

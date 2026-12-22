@@ -10,7 +10,7 @@ from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 
-from director import __version__, analysis, frames, story, timeline
+from director import __version__, analysis, caption_ass, captions, frames, speech, story, timeline
 from director import project as pj
 from director import storyboard as sb
 from director.ai import base, manual
@@ -256,6 +256,97 @@ def _show_findings(found: story.Findings) -> None:
     print("\nPilih dengan perintah style, misalnya: style <proyek> --gaya 1 --durasi 30")
 
 
+def run_transcribe(args: argparse.Namespace) -> None:
+    project = pj.open_project(args.proyek)
+    book, warnings = speech.transcribe_project(
+        project, args.sumber, args.model, args.bahasa, args.ulang, report
+    )
+    for warning in warnings:
+        print(f"Peringatan: {warning}", file=sys.stderr)
+    for source_id in args.sumber or project.board.sumber:
+        found = book.sumber.get(source_id)
+        if found is not None and found.kata:
+            print(f"\n{source_id}: {' '.join(word.teks for word in found.kata)}")
+    print("\nPeriksa tiap kata dengan perintah words, lalu perbaiki dengan perintah word.")
+
+
+def run_words(args: argparse.Namespace) -> None:
+    project = pj.open_project(args.proyek)
+    show_words(speech.words_of(project, speech.load_speech(project.folder), args.sumber))
+
+
+def run_word(args: argparse.Namespace) -> None:
+    project = pj.open_project(args.proyek)
+    book = speech.load_speech(project.folder)
+    start, end = (None if value is None else parse_time(value)
+                  for value in (args.mulai, args.selesai))
+    changed = speech.edit_words(
+        speech.words_of(project, book, args.sumber), args.nomor, args.sampai, args.teks,
+        start, end, project.board.sumber[args.sumber].durasi,
+        *(None if value is None else value == "ya" for value in (args.tekan, args.baru)),
+    )
+    speech.save_speech(
+        project.folder, replace(book, sumber={**book.sumber, args.sumber: changed})
+    )
+    show_words(changed)
+
+
+def show_words(found: speech.Speech) -> None:
+    for number, word in enumerate(found.kata, start=1):
+        mark = "  * ditekankan" if word.tekan else ""
+        mark += "  | awal kalimat" if word.baru else ""
+        mark += "  ? periksa" if word.yakin < speech.DOUBTFUL else ""
+        print(f"  {number:3d}  {word.mulai:8.2f} - {word.selesai:.2f}  {word.teks}{mark}")
+    if not found.kata:
+        print("  (tidak ada ucapan)")
+
+
+def run_caption(args: argparse.Namespace) -> None:
+    project = pj.open_project(args.proyek)
+    style = captions.load_style(project.folder)
+    changes: dict[str, object] = {
+        name: getattr(args, name)
+        for name in ("kata", "ukuran", "mendatar", "tegak", "cahaya", "latar", "huruf")
+        if getattr(args, name) is not None
+    }
+    for name in ("aktif", "tanda_baca"):
+        if getattr(args, name) is not None:
+            changes[name] = getattr(args, name) == "ya"
+    for name in ("warna", "warna_tekan"):
+        if getattr(args, name) is not None:
+            changes[name] = getattr(args, name).removeprefix("#").upper()
+    if args.font is not None:
+        font = None if args.font == "bawaan" else args.font
+        changes["font"] = font and _file(project, font, captions.FONT_EXTENSIONS)
+    if changes:
+        style = replace(style, **changes)
+        caption_ass.read_font(captions.font_file(project, style))
+        captions.save_style(project.folder, style)
+    show_captions(project, style)
+
+
+def show_captions(project: pj.Project, style: captions.CaptionStyle) -> None:
+    settings = project.board.pengaturan
+    print(f"Caption : {'aktif' if style.aktif else 'mati (nyalakan dengan --aktif ya)'}")
+    print(f"Tulisan : {style.kata} kata, ukuran {style.ukuran:g}%, huruf {style.huruf}, "
+          f"tanda baca {'ya' if style.tanda_baca else 'tidak'}, font {style.font or 'Inter Bold'}")
+    print(f"Posisi  : mendatar {style.mendatar:g}%, tegak {style.tegak:g}%")
+    print(f"Warna   : {style.warna}, penekanan {style.warna_tekan}, cahaya {style.cahaya:g}, "
+          f"latar {style.latar:g}")
+    known = speech.load_speech(project.folder).sumber
+    offset = 0
+    for shot, frames_, found in zip(project.board.shots, project.board.frame_counts(),
+                                    captions.shot_captions(project, style)):
+        begin = float(offset / settings.frame_rate)
+        offset += frames_
+        note = ("" if found else " bisu" if shot.bisu
+                else " belum ditranskripsi" if shot.sumber not in known else " tidak ada ucapan")
+        print(f"\n{shot.id} ({shot.sumber}){note}")
+        for caption in found:
+            text = " ".join(f"*{word.teks}*" if word.tekan else word.teks for word in caption.kata)
+            print(f"  {begin + caption.mulai:8.2f} - {begin + caption.selesai:.2f}  {text}")
+
+
 def run_relink(args: argparse.Namespace) -> None:
     project = pj.open_project(args.proyek)
     board = pj.relink(project, args.sumber, args.video, args.isi_berubah)
@@ -418,6 +509,37 @@ def build_parser() -> argparse.ArgumentParser:
 
     add("sheet", "buat lembar kontak berisi gambar tiap adegan", run_sheet)
 
+    listen = add("transcribe", "ubah ucapan menjadi kata berwaktu, secara lokal", run_transcribe)
+    listen.add_argument("sumber", nargs="*", help="ID video seperti V01 (default: semua)")
+    listen.add_argument("--ulang", action="store_true",
+                        help="transkripsi lagi; koreksi kata pada video itu diganti")
+    listen.add_argument("--bahasa", default="id", help="kode bahasa (default: id)")
+    listen.add_argument("--model", help=f"file model (default: models/{speech.MODEL_FILE})")
+    words = add("words", "tampilkan kata dan waktunya di satu video", run_words)
+    words.add_argument("sumber", help="ID video seperti V01")
+    word = add("word", "perbaiki, pecah, gabung, atau hapus kata", run_word)
+    word.add_argument("sumber", help="ID video seperti V01")
+    word.add_argument("nomor", type=int, help="nomor kata dari perintah words")
+    word.add_argument("--sampai", type=int, help="nomor kata terakhir yang ikut diganti")
+    word.add_argument("--teks", help="teks pengganti; teks kosong menghapus")
+    word.add_argument("--mulai", help="waktu mulai di video sumber")
+    word.add_argument("--selesai", help="waktu selesai di video sumber")
+    word.add_argument("--tekan", choices=("ya", "tidak"), help="tekankan kata ini di caption")
+    word.add_argument("--baru", choices=("ya", "tidak"),
+                      help="mulai caption baru di kata ini (default: awal kalimat)")
+    text = add("caption", "tampilkan atau ubah caption beranimasi", run_caption)
+    text.add_argument("--aktif", choices=("ya", "tidak"))
+    text.add_argument("--kata", type=int, help="kata per caption, 1 sampai 6")
+    text.add_argument("--ukuran", type=float, help="persen tinggi video, 2 sampai 12")
+    text.add_argument("--mendatar", type=float, help="titik tengah tulisan, persen lebar video")
+    text.add_argument("--tegak", type=float, help="titik tengah tulisan, persen tinggi video")
+    text.add_argument("--warna", help="warna kata, misalnya FFFFFF")
+    text.add_argument("--warna-tekan", help="warna kata yang ditekankan, misalnya FFA767")
+    text.add_argument("--cahaya", type=float, help="cahaya di sekeliling huruf, 0 sampai 100")
+    text.add_argument("--latar", type=float, help="penggelap di belakang tulisan, 0 sampai 100")
+    text.add_argument("--huruf", choices=captions.LETTERS)
+    text.add_argument("--tanda-baca", choices=("ya", "tidak"))
+    text.add_argument("--font", help="file .ttf atau .otf, atau 'bawaan' untuk Inter Bold")
     link = add("relink", "tunjuk lokasi baru video yang dipindah", run_relink)
     link.add_argument("sumber", help="ID sumber seperti V01")
     link.add_argument("video", help="lokasi baru")

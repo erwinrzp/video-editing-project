@@ -893,10 +893,10 @@ class CommandLineTests(RenderTestCase):
         tl.verify_video(self.out, 45, Fraction(25))
 
     def test_no_network_or_new_packages_in_code(self):
-        allowed = {"__future__", "argparse", "collections", "contextlib", "dataclasses",
-                   "datetime", "director", "editor", "fractions", "hashlib", "json", "main",
-                   "math", "os", "pathlib", "re", "shutil", "signal", "statistics", "sys",
-                   "tempfile", "typing", "uuid", "webbrowser"}
+        allowed = {"__future__", "argparse", "array", "collections", "contextlib",
+                   "dataclasses", "datetime", "director", "editor", "fractions", "hashlib", "json", "main",
+                   "math", "os", "pathlib", "re", "shutil", "signal", "statistics",
+                   "struct", "sys", "tempfile", "typing", "uuid", "webbrowser"}
         for file in (ROOT / "studio.py", *(ROOT / "director").glob("*.py"),
                      *(ROOT / "director/ai").glob("*.py")):
             names = re.findall(r"^\s*(?:from|import) (\w+)", file.read_text("utf-8"), re.M)

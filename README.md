@@ -129,6 +129,81 @@ python studio.py render output/proyek/liburan -o output/liburan.mp4
   setujui, dan render ke `hasil.mp4` di folder proyek. Halaman hanya bisa dibuka dari komputer
   yang sama lewat alamat berkode yang tampil di terminal. Jangan bagikan alamat itu. Tutup
   dengan Ctrl+C. Pilihan `--tanpa-browser` hanya menampilkan alamatnya.
+
+### Ucapan per kata (opsional)
+
+Mengubah ucapan menjadi kata beserta waktunya, sebagai bahan caption. Transkripsi berjalan di komputer sendiri dengan
+[whisper.cpp](https://github.com/ggml-org/whisper.cpp), program terpisah seperti FFmpeg.
+Tidak ada paket Python tambahan, dan suara tidak dikirim ke mana pun.
+
+Persiapan, satu kali saja:
+
+1. Pasang `whisper-cli`. macOS: `brew install whisper-cpp`. Windows: ambil zip dari
+   [halaman rilis](https://github.com/ggml-org/whisper.cpp/releases) dan taruh isinya, termasuk
+   `whisper-cli.exe`, langsung di folder `models/` proyek ini. Linux: bangun dari sumber sesuai
+   petunjuk whisper.cpp.
+2. Unduh model (574 MB) ke folder `models/`. Folder ini tidak masuk GitHub.
+
+```bash
+curl -L --create-dirs -o models/ggml-large-v3-turbo-q5_0.bin https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin
+```
+
+```bash
+# Transkripsi semua video di proyek, atau hanya V01
+python studio.py transcribe output/proyek/liburan
+python studio.py transcribe output/proyek/liburan V01
+
+# Lihat kata bernomor, lalu perbaiki
+python studio.py words output/proyek/liburan V01
+python studio.py word output/proyek/liburan V01 5 --teks "Mercy"
+python studio.py word output/proyek/liburan V01 5 --mulai 1.20 --selesai 1.55
+python studio.py word output/proyek/liburan V01 7 --sampai 8 --teks "customerku"
+```
+
+- Hasilnya disimpan di `ucapan.json` di folder proyek, dengan satu versi sebelumnya di
+  `ucapan.cadangan.json`. `proyek.json` tidak berubah.
+- Waktu kata mengikuti video asli, jadi memotong atau memindah klip tidak perlu transkripsi
+  ulang.
+- `word` juga bisa memecah kata (isi `--teks` dengan beberapa kata) dan menghapus kata
+  (`--teks ""`).
+- Transkripsi bisa salah, terutama nama merek, nama tempat, dan bahasa daerah. Kata yang
+  meragukan ditandai `? periksa`, tetapi kata lain tetap perlu dibaca sekali.
+- Rekaman yang sangat pelan dianggap tanpa ucapan. Pada rekaman keras tanpa orang bicara (mesin,
+  angin, musik), whisper.cpp bisa mengarang kalimat seperti "Terima kasih telah menonton".
+  Hapus kata seperti itu dengan `word`.
+- Transkripsi ulang dengan `--ulang` mengganti koreksi pada video tersebut. Bahasa lain dipilih
+  dengan `--bahasa`, misalnya `--bahasa en`.
+
+### Caption beranimasi (opsional)
+
+Kata muncul saat diucapkan dan tertanam permanen di video. Bahannya kata dari bagian Ucapan.
+
+```bash
+# Nyalakan, lalu lihat pembagian captionnya
+python studio.py caption output/proyek/liburan --aktif ya
+
+# Tekankan kata, atau mulai caption baru di kata tertentu
+python studio.py word output/proyek/liburan V01 2 --tekan ya
+python studio.py word output/proyek/liburan V01 6 --baru ya
+
+# Ubah tampilan, lalu lihat hasilnya
+python studio.py caption output/proyek/liburan --kata 3 --ukuran 6 --tegak 60 --warna-tekan FFD117
+python studio.py preview output/proyek/liburan
+```
+
+- Caption mengikuti kata di video asli, jadi ikut sendiri saat klip dipotong atau dipindah. Klip
+  yang dibisukan tidak diberi caption.
+- `--ukuran` dan `--tegak` dalam persen tinggi video, `--mendatar` dalam persen lebar video.
+  Kata yang terlalu panjang mengecil sendiri.
+- `--cahaya` dan `--latar` bernilai 0 sampai 100. Latar menggelapkan pita di belakang tulisan
+  agar tetap terbaca di gambar terang.
+- Kata yang diucapkan sangat cepat digabung, jadi satu caption bisa berisi sampai dua kata lebih
+  banyak daripada `--kata`.
+- Font bawaannya [Inter](https://github.com/rsms/inter) Bold (SIL Open Font License, lihat
+  `fonts/Inter-LICENSE.txt`). Font lain dipakai dengan `--font file.ttf`. Emoji belum didukung.
+- Pengaturannya disimpan di `caption.json`. Mengubah kata atau tampilan membatalkan persetujuan,
+  dan hanya klip yang captionnya berubah yang dirender ulang.
+
 ### Bantuan AI, salin manual (opsional)
 
 Paling mudah dikerjakan di halaman `web`, bagian "Bantuan AI, salin manual". Lewat terminal:
@@ -173,6 +248,9 @@ director/
   project.py        simpan, buka, dan periksa video sumber
   timeline.py       render, pratinjau, cache, pemeriksaan hasil
   analysis.py       analisis adegan dan penyusunan otomatis tanpa AI
+  speech.py         ucapan per kata lewat whisper.cpp, dan koreksinya
+  captions.py       pengaturan caption dan pembagian katanya
+  caption_ass.py    animasi caption untuk FFmpeg
   frames.py         pemilihan frame dan lembar kontak
   story.py          permintaan cerita untuk AI dan pemeriksaan jawabannya
   ai/               penghubung AI (baru ada mode salin manual)
@@ -188,6 +266,8 @@ editor/
   color.py          color grading
 assets/             bahan mentah (tidak masuk GitHub)
 output/             hasil render (tidak masuk GitHub)
+fonts/              font caption dan lisensinya
+models/             model ucapan, diunduh sendiri (tidak masuk GitHub)
 prompts/            teks permintaan AI dan kerangka cerita
 tests/              pengujian
 ```
