@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import signal
 import sys
 from collections.abc import Sequence
 from dataclasses import replace
@@ -202,6 +203,27 @@ def run_render(args: argparse.Namespace) -> Path:
     return timeline.render_final(project, output, args.overwrite, report)
 
 
+def run_web(args: argparse.Namespace) -> None:
+    # Dimuat di sini, agar perintah lain sama sekali tidak memuat modul jaringan.
+    import webbrowser
+
+    from director import web
+
+    try:
+        server = web.ReviewServer(Path(args.proyek), args.port)
+    except (OSError, OverflowError) as error:
+        raise EditorError(f"Halaman tidak bisa dibuka di port {args.port}: {error}") from error
+    with server:
+        report(f"Halaman review: {server.url}")
+        report("Hanya bisa dibuka dari komputer ini. Tekan Ctrl+C untuk menutup.")
+        if not args.tanpa_browser:
+            webbrowser.open(server.url)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            report("Halaman ditutup.")
+
+
 def run_clean(args: argparse.Namespace) -> None:
     freed = timeline.clean_cache(pj.open_project(args.proyek))
     print(f"Cache dibersihkan: {freed / 1e6:.1f} MB")
@@ -325,6 +347,10 @@ def build_parser() -> argparse.ArgumentParser:
     add("preview", "buat video pratinjau 540p", run_preview)
     add("approve", "setujui storyboard saat ini", run_approve)
 
+    page = add("web", "buka halaman review di browser komputer ini", run_web)
+    page.add_argument("--port", type=int, default=0, help="default: port kosong mana saja")
+    page.add_argument("--tanpa-browser", action="store_true", help="hanya tampilkan alamatnya")
+
     render = add("render", "buat hasil akhir dari storyboard yang disetujui", run_render)
     render.add_argument("-o", "--output", help="file hasil (default: hasil.mp4 di folder proyek)")
     render.add_argument("--overwrite", action="store_true", help="timpa file hasil")
@@ -353,4 +379,6 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 if __name__ == "__main__":
     handle_stop_signals()
+    if hasattr(signal, "SIGBREAK"):  # Windows: cara halaman review menghentikan pekerjaan
+        signal.signal(signal.SIGBREAK, signal.default_int_handler)
     sys.exit(main())

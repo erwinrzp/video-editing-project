@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Review storyboard</title>
+<link rel="stylesheet" href="/style.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<header>
+  <div class="title">
+    <h1 id="nama">Memuat…</h1>
+    <p id="ringkasan"></p>
+  </div>
+  <button id="urungkan" type="button">Urungkan</button>
+  <button id="buat-pratinjau" type="button">Buat pratinjau</button>
+  <button id="setujui" type="button" class="primary">Setujui</button>
+  <button id="render" type="button">Render hasil akhir</button>
+</header>
+
+<div id="pesan" role="alert" hidden><span></span><button type="button">Tutup</button></div>
+<div id="pekerjaan" role="status" hidden>
+  <span></span><progress max="1"></progress><button type="button">Hentikan</button>
+</div>
+
+<main>
+  <section id="storyboard" aria-labelledby="judul-storyboard">
+    <h2 id="judul-storyboard">Storyboard</h2>
+    <p class="hint">Seret klip untuk mengubah urutan, atau pilih klip untuk mengubah potongannya.</p>
+    <ol id="klip"></ol>
+    <p id="kosong" hidden>Belum ada klip. Tambahkan dari daftar video di bawah.</p>
+  </section>
+
+  <aside>
+    <section id="penyunting" aria-labelledby="judul-klip" hidden>
+      <h2 id="judul-klip"></h2>
+      <div class="cuts">
+        <figure><img id="gambar-mulai" alt="Gambar di titik awal"><figcaption>Awal</figcaption></figure>
+        <figure><img id="gambar-selesai" alt="Gambar di titik akhir"><figcaption>Akhir</figcaption></figure>
+      </div>
+      <label>Mulai (detik)
+        <input id="geser-mulai" type="range" min="0" step="0.01" aria-label="Geser titik awal">
+        <input id="mulai" type="number" min="0" step="0.01"></label>
+      <label>Selesai (detik)
+        <input id="geser-selesai" type="range" min="0" step="0.01" aria-label="Geser titik akhir">
+        <input id="selesai" type="number" min="0" step="0.01"></label>
+      <label>Volume (dB) <input id="volume" type="number" min="-60" max="30" step="1"></label>
+      <label class="check"><input id="bisu" type="checkbox"> Bisukan klip ini</label>
+      <label>Catatan <input id="catatan" type="text" maxlength="300"></label>
+      <div class="row">
+        <button id="maju" type="button">Pindah ke depan</button>
+        <button id="mundur" type="button">Pindah ke belakang</button>
+        <button id="buang" type="button" class="danger">Buang klip</button>
+      </div>
+    </section>
+
+    <section aria-labelledby="judul-pratinjau">
+      <h2 id="judul-pratinjau">Pratinjau</h2>
+      <video id="pratinjau" controls preload="metadata" hidden></video>
+      <p id="status-pratinjau"></p>
+      <p id="status-hasil"></p>
+    </section>
+
+    <section aria-labelledby="judul-pengaturan">
+      <h2 id="judul-pengaturan">Pengaturan video</h2>
+      <div class="grid">
+        <label>Lebar <input id="lebar" type="number" min="64" max="8192" step="2"></label>
+        <label>Tinggi <input id="tinggi" type="number" min="64" max="8192" step="2"></label>
+        <label>Fps <input id="fps" type="number" min="1" max="120" step="any"></label>
+        <label>Bingkai <select id="bingkai"></select></label>
+        <label>Warna <select id="warna"></select></label>
+        <label>Volume musik <input id="volume-musik" type="number" min="0" max="2" step="0.05"></label>
+        <label>Fade awal (dtk) <input id="fade-awal" type="number" min="0" max="60" step="0.1"></label>
+        <label>Fade akhir (dtk) <input id="fade-akhir" type="number" min="0" max="60" step="0.1"></label>
+      </div>
+      <p id="file-pendukung" class="hint"></p>
+    </section>
+  </aside>
+
+  <section id="video" aria-labelledby="judul-video">
+    <h2 id="judul-video">Video di proyek ini</h2>
+    <div class="row">
+      <button id="analisis" type="button">Analisis adegan</button>
+      <label>Target durasi (dtk) <input id="target" type="number" min="1" step="1" placeholder="semua"></label>
+      <button id="otomatis" type="button">Susun otomatis</button>
+    </div>
+    <p class="hint">Susun otomatis mengganti seluruh storyboard tanpa AI. Bisa diurungkan.</p>
+    <ul id="sumber"></ul>
+  </section>
+</main>
+</body>
+</html>

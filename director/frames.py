@@ -113,6 +113,27 @@ def make_sheets(project: pj.Project, results: Mapping[str, Analysis]) -> list[Pa
     return [folder / sheet.name for sheet in ready]
 
 
+def extract_frame(
+    path: Path, info: pj.VideoInfo, time: float, size: tuple[int, int], output: Path
+) -> Path:
+    """Simpan satu frame sebagai gambar, dengan tepi hitam bila rasionya berbeda."""
+    width, height = size
+    # Sedikit lebih awal, agar pembulatan tidak melompati frame yang dituju.
+    time = max(time - 0.002, 0)
+    source, trim = ["-ss", f"{time:.6f}", "-i", str(path)], ""
+    if not info.is_seekable:
+        source, trim = ["-i", str(path)], f"trim=start={time:.6f},"
+    return ffmpeg.render(
+        [*source, "-map", f"0:{info.index}", "-vf",
+         f"{trim}scale=iw*sar:ih,setsar=1,"
+         f"scale={width}:{height}:force_original_aspect_ratio=decrease"
+         f":force_divisible_by=2,{_normalize_color(info)},"
+         f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2",
+         "-frames:v", "1", "-update", "1"],
+        output,
+    )
+
+
 def _make_sheet(
     project: pj.Project, infos: Mapping[str, pj.VideoInfo], picks: list[Pick], output: Path
 ) -> None:
@@ -120,22 +141,9 @@ def _make_sheet(
     workspace = output.parent
     try:
         for index, pick in enumerate(picks):
-            info = infos[pick.sumber]
             path = project.path_of(project.board.sumber[pick.sumber].lokasi)
-            # Sedikit lebih awal, agar pembulatan tidak melompati frame yang dituju.
-            time = max(pick.waktu - 0.002, 0)
-            source, trim = ["-ss", f"{time:.6f}", "-i", str(path)], ""
-            if not info.is_seekable:
-                source, trim = ["-i", str(path)], f"trim=start={time:.6f},"
-            ffmpeg.render(
-                [*source, "-map", f"0:{info.index}", "-vf",
-                 f"{trim}scale=iw*sar:ih,setsar=1,"
-                 f"scale={width}:{height}:force_original_aspect_ratio=decrease"
-                 f":force_divisible_by=2,{_normalize_color(info)},"
-                 f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2",
-                 "-frames:v", "1", "-update", "1"],
-                workspace / f"frame{index}.png",
-            )
+            extract_frame(path, infos[pick.sumber], pick.waktu, (width, height),
+                          workspace / f"frame{index}.png")
         labels = [
             (pick.label, index % columns * width, index // columns * height)
             for index, pick in enumerate(picks)

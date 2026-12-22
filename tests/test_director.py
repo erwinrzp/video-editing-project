@@ -2,6 +2,7 @@
 
 import array
 import contextlib
+import http.client
 import io
 import json
 import os
@@ -11,6 +12,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from dataclasses import replace
@@ -27,6 +29,7 @@ from director import frames as fr  # noqa: E402
 from director import project as pj  # noqa: E402
 from director import storyboard as sb  # noqa: E402
 from director import timeline as tl  # noqa: E402
+from director import web  # noqa: E402
 from editor import ffmpeg  # noqa: E402
 from editor.errors import EditorError, FFmpegError, ValidationError  # noqa: E402
 
@@ -890,10 +893,20 @@ class CommandLineTests(RenderTestCase):
     def test_no_network_or_new_packages_in_code(self):
         allowed = {"__future__", "argparse", "collections", "contextlib", "dataclasses",
                    "datetime", "director", "editor", "fractions", "hashlib", "json", "main",
-                   "math", "os", "pathlib", "re", "shutil", "statistics", "sys", "tempfile", "typing", "uuid"}
+                   "math", "os", "pathlib", "re", "shutil", "signal", "statistics", "sys",
+                   "tempfile", "typing", "uuid", "webbrowser"}
         for file in (ROOT / "studio.py", *(ROOT / "director").glob("*.py")):
             names = re.findall(r"^\s*(?:from|import) (\w+)", file.read_text("utf-8"), re.M)
             self.assertLessEqual(set(names), allowed, file.name)
+
+    def test_web_page_is_self_contained(self):
+        """Server hanya mendengarkan komputer ini, dan halaman tidak memuat apa pun dari luar."""
+        self.assertEqual(web.HOST, "127.0.0.1")
+        code = (ROOT / "director/web/__init__.py").read_text("utf-8")
+        self.assertNotRegex(code, r"urlopen|urllib\.request|http\.client|import socket")
+        for name in ("index.html", "app.js", "style.css"):
+            text = (ROOT / "director/web" / name).read_text("utf-8")
+            self.assertNotRegex(text, r"https?://|@import|innerHTML|eval\(", name)
 
     def test_edit_commands(self):
         out = self.ok("new", self.folder, self.shared, "--nama", "liburan")
@@ -1306,6 +1319,288 @@ class FrameTests(RenderTestCase):
             with self.assertRaises(FFmpegError):
                 fr.make_sheets(project, results)
         self.assertEqual(sheet.read_bytes(), before)
+
+
+class WebTests(RenderTestCase):
+    def setUp(self):
+        super().setUp()
+        self.project = self.new()
+        self.server = web.ReviewServer(self.folder)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.cookie = f"{self.server.cookie}={self.server.code}"
+
+    def ask(self, method, path, body=None, **headers):
+        """Kirim permintaan; header bernilai None dihilangkan."""
+        host = f"127.0.0.1:{self.server.server_port}"
+        sent = {"Host": host, "Cookie": self.cookie, "Origin": self.server.origin,
+                "Content-Type": "application/json"}
+        sent.update({name.replace("_", "-"): value for name, value in headers.items()})
+        connection = http.client.HTTPConnection(host, timeout=30)
+        self.addCleanup(connection.close)
+        connection.putrequest(method, path, skip_host=True)
+        content = json.dumps(body).encode() if not isinstance(body, bytes) else body
+        if method == "POST":
+            sent.setdefault("Content-Length", str(len(content)))
+        for name, value in sent.items():
+            if value is not None:
+                connection.putheader(name, value)
+        connection.endheaders(content if method == "POST" else None)
+        response = connection.getresponse()
+        return response, response.read()
+
+    def state(self):
+        response, body = self.ask("GET", "/api/keadaan")
+        self.assertEqual(response.status, 200)
+        return json.loads(body)
+
+    def post(self, path, expected=200, version=None, **body):
+        body["versi"] = version or self.state()["versi"]
+        response, answer = self.ask("POST", path, body)
+        answer = json.loads(answer)
+        self.assertEqual(response.status, expected, answer)
+        return answer
+
+    def edit(self, action, expected=200, version=None, **data):
+        return self.post("/api/edit", expected, version, aksi=action, data=data)
+
+    def finish(self, kind, **options):
+        self.post("/api/mulai", jenis=kind, **options)
+        self.server.review._job.wait(60)
+        return self.state()
+
+    # Akses
+
+    def test_sign_in(self):
+        page = self.server.url.removeprefix(self.server.origin)
+        response, _ = self.ask("GET", page, Cookie=None)
+        self.assertEqual((response.status, response.headers["Location"]), (303, "/"))
+        cookie = response.headers["Set-Cookie"]
+        self.assertIn("HttpOnly", cookie)
+        self.assertIn("SameSite=Strict", cookie)
+        response, body = self.ask("GET", "/", Cookie=cookie.partition(";")[0])
+        self.assertEqual(response.status, 200)
+        self.assertIn(b"Storyboard", body)
+        self.assertIn("default-src 'none'", response.headers["Content-Security-Policy"])
+        self.assertEqual(self.ask("GET", "/masuk?kode=salah")[0].status, 403)
+        self.assertEqual(self.ask("GET", "/masuk?kode=%C3%A9")[0].status, 403)
+        self.assertGreaterEqual(len(self.server.code), 32)
+
+    def test_everything_needs_the_code(self):
+        for path in ("/", "/app.js", "/api/keadaan", "/gambar?sumber=V01&waktu=0", "/hasil.mp4"):
+            for cookie in (None, "", f"{self.server.cookie}=salah", "a=b; ;=;"):
+                with self.subTest(path, cookie=cookie):
+                    self.assertEqual(self.ask("GET", path, Cookie=cookie)[0].status, 403)
+        self.assertEqual(self.ask("POST", "/api/edit", {}, Cookie=None)[0].status, 403)
+
+    def test_other_sites_are_refused(self):
+        before = (self.folder / pj.PROJECT_FILE).read_bytes()
+        body = {"aksi": "buang", "data": {"id": "shot-01"}, "versi": self.state()["versi"]}
+        for headers in ({"Origin": "https://jahat.example"}, {"Origin": None}, {"Origin": "null"},
+                        {"Content_Type": "text/plain"}, {"Host": "jahat.example"}):
+            with self.subTest(headers):
+                self.assertEqual(self.ask("POST", "/api/edit", body, **headers)[0].status, 403)
+        self.assertEqual(self.ask("GET", "/", Host="jahat.example")[0].status, 403)
+        self.assertEqual((self.folder / pj.PROJECT_FILE).read_bytes(), before)
+
+    def test_only_project_files_are_served(self):
+        for path in ("/proyek.json", "/../proyek.json", "/%2e%2e/proyek.json", "/__init__.py",
+                     "/cache/", "//etc/passwd", "/gambar?sumber=../a&waktu=0", "/pratinjau.mp4"):
+            with self.subTest(path):
+                self.assertEqual(self.ask("GET", path)[0].status, 404)
+
+    def test_bad_requests(self):
+        self.assertEqual(self.ask("POST", "/api/edit", b"{")[0].status, 400)
+        self.assertEqual(self.ask("POST", "/api/edit", b"[" * 60000)[0].status, 400)
+        self.assertEqual(self.ask("POST", "/api/edit", [])[0].status, 400)
+        self.assertEqual(self.ask("POST", "/api/lain", {})[0].status, 404)
+        for length in ("99999999", "-1", "x"):
+            with self.subTest(length):
+                self.assertEqual(self.ask("POST", "/api/edit", b"", Content_Length=length)[0].status, 413)
+
+    # Edit
+
+    def test_edits_are_saved_to_the_project(self):
+        self.edit("pindah", id="shot-02", urutan=1)
+        self.edit("klip", id="shot-01", mulai=0.5, selesai=1.5, volume_db=-3, bisu=True,
+                  catatan="<b>pembuka</b>")
+        self.edit("tambah", sumber="V02", mulai=0.2, selesai=0.8, urutan=1)
+        self.edit("buang", id="shot-02")
+        state = self.edit("pengaturan", warna="hangat", bingkai="penuh", fade_akhir=0.2,
+                          volume_musik=0.4)
+        board = pj.open_project(self.folder).board
+        self.assertEqual(order(board), ["shot-03", "shot-01"])
+        shot = board.shots[1]
+        self.assertEqual((shot.mulai, shot.selesai, shot.volume_db, shot.bisu, shot.catatan),
+                         (0.5, 1.5, -3, True, "<b>pembuka</b>"))
+        self.assertEqual((board.pengaturan.warna.preset, board.pengaturan.musik.volume), ("hangat", 0.4))
+        self.assertEqual(state["shots"], sb.board_to_dict(board)["shots"])
+
+    def test_undo(self):
+        first = pj.open_project(self.folder).board
+        self.assertFalse(self.state()["bisa_urungkan"])
+        self.edit("buang", id="shot-01")
+        self.edit("pengaturan", fps=30)
+        self.edit("urungkan")
+        state = self.edit("urungkan")
+        self.assertFalse(state["bisa_urungkan"])
+        self.assertEqual(pj.open_project(self.folder).board, first)
+        self.edit("urungkan", expected=400)
+
+    def test_bad_edits_change_nothing(self):
+        before = (self.folder / pj.PROJECT_FILE).read_bytes()
+        for action, data in (
+            ("lain", {}), (None, {}), ("pindah", {"id": "shot-01", "urutan": 9}),
+            ("pindah", {"id": "shot-01", "urutan": "1"}), ("buang", {"id": "shot-09"}),
+            ("buang", {}), ("klip", {"id": "shot-01", "selesai": 99}),
+            ("klip", {"id": "shot-01", "mulai": None}), ("klip", {"id": "shot-01", "sumber": "V02"}),
+            ("tambah", {"sumber": []}), ("tambah", {"sumber": "V09"}),
+            ("pengaturan", {"lebar": 7}), ("pengaturan", {"warna": "ungu"}),
+            ("pengaturan", {"subtitle": "/etc/passwd"}), ("setujui", {"id": "shot-01"}),
+        ):
+            with self.subTest(action, data=data):
+                self.assertIn("kesalahan", self.post("/api/edit", 400, aksi=action, data=data))
+        self.post("/api/edit", 400, aksi="buang", data=[])
+        self.assertEqual((self.folder / pj.PROJECT_FILE).read_bytes(), before)
+
+    def test_stale_page_cannot_overwrite_newer_changes(self):
+        old = self.edit("pengaturan", fps=30)["versi"]
+        project = pj.open_project(self.folder)  # diubah lewat terminal
+        self.save(project, sb.move_shot(project.board, "shot-01", 2))
+        self.edit("buang", expected=409, version=old, id="shot-01")
+        self.assertEqual(len(pj.open_project(self.folder).board.shots), 2)
+        self.assertFalse(self.state()["bisa_urungkan"])
+
+    def test_approval(self):
+        self.assertFalse(self.state()["disetujui"])
+        self.assertTrue(self.edit("setujui")["disetujui"])
+        self.assertFalse(self.edit("klip", id="shot-01", mulai=0.2)["disetujui"])
+
+    def test_missing_video_is_shown(self):
+        lost = Path(shutil.copy(self.b, self.dir / "asal.mp4"))
+        self.save(self.project, pj.add_video(self.project, lost))
+        self.assertEqual({s["status"] for s in self.state()["sumber"]}, {"ada"})
+        source = replace(self.project.board.sumber["V02"], lokasi="hilang.mp4")
+        project = pj.open_project(self.folder)
+        self.save(project, replace(project.board, sumber={**project.board.sumber, "V02": source}))
+        self.assertEqual([s["status"] for s in self.state()["sumber"]], ["ada", "hilang"])
+        self.assertIn("V02 hilang", self.edit("setujui", expected=400)["kesalahan"])
+        self.assertEqual(self.ask("GET", "/gambar?sumber=V02&waktu=0")[0].status, 404)
+
+    # Gambar dan video
+
+    def test_frames(self):
+        images = []
+        for time in ("0", "1.00", "2"):  # 2 detik = ujung video
+            response, body = self.ask("GET", f"/gambar?sumber=V01&waktu={time}")
+            self.assertEqual((response.status, body[:2]), (200, b"\xff\xd8"))
+            images.append(body)
+        self.assertEqual(len(set(images)), 3)
+        with mock.patch.object(web, "extract_frame", side_effect=AssertionError):
+            self.assertEqual(self.ask("GET", "/gambar?sumber=V01&waktu=1")[1], images[1])
+        for query in ("sumber=V01", "sumber=V01&waktu=x", "sumber=V01&waktu=nan",
+                      "sumber=V01&waktu=-1", "sumber=V01&waktu=99", "waktu=1"):
+            with self.subTest(query):
+                self.assertEqual(self.ask("GET", f"/gambar?{query}")[0].status, 404)
+
+    def test_video_ranges(self):
+        data = bytes(range(256)) * 4
+        (self.folder / "pratinjau.mp4").write_bytes(data)
+        for header, status, expected in (
+            (None, 200, data), ("bytes=0-9", 206, data[:10]), ("bytes=1000-", 206, data[1000:]),
+            ("bytes=-5", 206, data[-5:]), ("bytes=5-99999", 206, data[5:]), ("aneh", 200, data),
+            ("bytes=5000-", 416, None),
+        ):
+            with self.subTest(header):
+                response, body = self.ask("GET", "/pratinjau.mp4", Range=header)
+                self.assertEqual(response.status, status)
+                if expected is not None:
+                    self.assertEqual(body, expected)
+        self.assertEqual(response.headers["Content-Range"], "bytes */1024")
+
+    def test_replaced_video_is_not_mixed(self):
+        """Bila file diganti saat dikirim, kiriman berhenti dan file tidak tertahan."""
+        video = self.folder / "pratinjau.mp4"
+        video.write_bytes(b"a" * 40_000_000)
+        connection = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=30)
+        self.addCleanup(connection.close)
+        connection.request("GET", "/pratinjau.mp4", headers={"Cookie": self.cookie})
+        response = connection.getresponse()
+        first = response.read(1000)
+        (self.folder / "baru.mp4").write_bytes(b"b" * 40_000_000)
+        os.replace(self.folder / "baru.mp4", video)
+        with self.assertRaises(http.client.IncompleteRead) as caught:
+            response.read()
+        self.assertEqual(set(first + caught.exception.partial), {ord("a")})
+
+    # Pekerjaan
+
+    def test_preview_approve_render(self):
+        state = self.finish("preview")
+        self.assertEqual(state["pekerjaan"]["status"], "selesai", state["pekerjaan"])
+        self.assertTrue(state["pratinjau"]["cocok"])
+        self.assertFalse(self.edit("pindah", id="shot-01", urutan=2)["pratinjau"]["cocok"])
+        job = self.finish("render")["pekerjaan"]
+        self.assertEqual(job["status"], "gagal")
+        self.assertIn("belum disetujui", job["pesan"])
+        self.edit("setujui")
+        state = self.finish("render")
+        self.assertEqual(state["pekerjaan"]["status"], "selesai", state["pekerjaan"])
+        tl.verify_video(self.folder / "hasil.mp4", 75, Fraction(25))
+        self.assertEqual(self.finish("render")["pekerjaan"]["status"], "gagal")  # tanpa izin timpa
+        self.assertEqual(self.finish("render", timpa=True)["pekerjaan"]["status"], "selesai")
+
+    def test_analyze_and_auto(self):
+        self.assertIsNone(self.state()["sumber"][0]["adegan"])
+        state = self.finish("analyze")
+        self.assertEqual(state["sumber"][0]["adegan"][0]["label"], "V01-S1")
+        before = pj.open_project(self.folder).board
+        state = self.finish("auto", durasi=1)
+        self.assertEqual((len(state["shots"]), state["bisa_urungkan"]), (1, True))
+        self.edit("urungkan")
+        self.assertEqual(pj.open_project(self.folder).board, before)
+        self.post("/api/mulai", 400, jenis="auto", durasi="--help")
+        self.post("/api/mulai", 400, jenis="clean")
+
+    def test_stop_job(self):
+        big = make_video(self.dir / "besar.mp4", "1920x1080", 8, 30)
+        project = pj.open_project(self.folder)
+        self.save(project, sb.change_settings(pj.add_video(project, big), lebar=1920, tinggi=1080))
+        self.edit("setujui")
+        self.post("/api/mulai", jenis="render")
+        self.post("/api/mulai", 409, jenis="preview")
+        deadline = time.monotonic() + 20
+        while not list(self.folder.glob("cache/.*")) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertEqual(self.state()["pekerjaan"]["status"], "berjalan")
+        self.assertEqual(self.post("/api/hentikan")["pekerjaan"]["status"], "dihentikan")
+        self.assertEqual(list(self.folder.glob("cache/.*")), [])
+        self.assertFalse((self.folder / "hasil.mp4").exists())
+
+    @unittest.skipIf(os.name == "nt", "sinyal POSIX")
+    def test_web_command_stops_cleanly(self):
+        for number, expected in ((signal.SIGINT, 0), (signal.SIGTERM, 143)):
+            with self.subTest(number):
+                process = subprocess.Popen(
+                    [sys.executable, "studio.py", "web", str(self.folder), "--tanpa-browser"],
+                    cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                    preexec_fn=lambda: signal.signal(signal.SIGINT, signal.default_int_handler),
+                )
+                self.assertRegex(process.stdout.readline(), r"http://127\.0\.0\.1:\d+/masuk\?kode=")
+                process.stdout.readline()
+                time.sleep(0.3)
+                process.send_signal(number)
+                _, errors = process.communicate(timeout=20)
+                self.assertEqual((process.returncode, "Traceback" in errors), (expected, False))
+
+    def test_web_command_errors(self):
+        for args in (("web", self.dir / "tidak-ada"),
+                     ("web", self.folder, "--port", self.server.server_port),
+                     ("web", self.folder, "--port", 99999)):
+            with self.subTest(args), contextlib.redirect_stderr(io.StringIO()) as errors:
+                self.assertEqual(studio.main([str(arg) for arg in args]), 1)
+                self.assertTrue(errors.getvalue().startswith("Error: "))
 
 
 if __name__ == "__main__":
