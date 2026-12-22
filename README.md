@@ -67,7 +67,7 @@ Lihat semua opsi dengan `python main.py <perintah> --help`.
   lambat, karena dibaca dari awal supaya hasilnya tepat.
 - Kode keluar: `0` berhasil, `1` error, `2` argumen salah, `130` atau `143` dihentikan.
 
-## Editor proyek (v0.2.0, tahap 1)
+## Editor proyek (v0.2.0, tahap 1 dan 2)
 
 `studio.py` menyusun banyak klip menjadi satu video lewat storyboard yang bisa disimpan dan
 dibuka kembali. Semuanya berjalan di komputer sendiri: tanpa AI, tanpa API key, dan tanpa
@@ -88,6 +88,11 @@ python studio.py remove output/proyek/liburan shot-02
 python studio.py set output/proyek/liburan --ukuran 1080x1920 --fps 30 --warna hangat --fade-akhir 0.5
 python studio.py set output/proyek/liburan --musik assets/lagu.mp3 --volume-musik 0.2 --subtitle assets/teks.srt
 python studio.py set output/proyek/liburan --klip shot-01 --volume -5
+
+# Analisis lokal: lihat nilai tiap adegan, atau susun klip otomatis sekitar 30 detik
+python studio.py analyze output/proyek/liburan
+python studio.py sheet output/proyek/liburan
+python studio.py auto output/proyek/liburan --durasi 30
 
 # Pratinjau 540p, setujui, lalu render
 python studio.py preview output/proyek/liburan
@@ -110,6 +115,16 @@ python studio.py render output/proyek/liburan -o output/liburan.mp4
 - Musik, LUT, subtitle, dan normalisasi dimatikan dengan nilai `tidak`, misalnya
   `--musik tidak`.
 - Video HDR diubah ke SDR. Ini membutuhkan FFmpeg dengan filter `zscale`.
+- `analyze` membagi video menjadi adegan dan memberi nilai 0-100 (60% ketajaman, 40%
+  pencahayaan). Nilai ini soal mutu gambar, bukan isi atau makna adegan.
+- `auto` mengganti seluruh susunan klip dengan adegan yang layak, urut menurut video dan
+  waktunya. Bagian buram, hitam, atau beku dilewati, dan potongan digeser ke jeda hening bila
+  ada. Susunan sebelumnya ada di `proyek.cadangan.json`, dan hasilnya tetap bisa diubah.
+- `sheet` membuat gambar ringkasan berlabel (misalnya `V03-S2`) di `lembar-kontak/`. Gambar ini
+  hanya disimpan di komputer sendiri.
+- Hasil analisis disimpan di `cache/`. Untuk video di atas 30 menit hanya keyframe yang
+  diperiksa: jauh lebih cepat, tetapi video dibagi rata sekitar 8 detik tanpa mendeteksi
+  pergantian adegan. Analisis membutuhkan FFmpeg 5.1 atau lebih baru.
 - Simpan proyek di dalam `output/` agar tidak ikut masuk GitHub.
 
 ## Struktur
@@ -121,6 +136,8 @@ director/
   storyboard.py     format storyboard, aturan edit, persetujuan
   project.py        simpan, buka, dan periksa video sumber
   timeline.py       render, pratinjau, cache, pemeriksaan hasil
+  analysis.py       analisis adegan dan penyusunan otomatis tanpa AI
+  frames.py         pemilihan frame dan lembar kontak
 editor/
   ffmpeg.py         pemanggilan FFmpeg dan FFprobe lewat subprocess
   validation.py     validasi file, waktu, dan angka

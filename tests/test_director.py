@@ -22,6 +22,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 import studio  # noqa: E402
+from director import analysis as an  # noqa: E402
+from director import frames as fr  # noqa: E402
 from director import project as pj  # noqa: E402
 from director import storyboard as sb  # noqa: E402
 from director import timeline as tl  # noqa: E402
@@ -412,10 +414,11 @@ class ProjectTests(DirectorTestCase):
             pj.assets_of(project)
 
 
-def pixel(path, at, x, y):
-    """Warna RGB satu titik."""
-    raw = ffmpeg_raw("-ss", at, "-i", path, "-frames:v", 1, "-vf",
-                     f"scale=in_color_matrix=bt709,format=rgb24,crop=4:4:{x}:{y}",
+def pixel(path, at, x, y, matrix="bt709"):
+    """Warna RGB satu titik. at=None untuk file gambar."""
+    seek = () if at is None else ("-ss", at)
+    raw = ffmpeg_raw(*seek, "-i", path, "-frames:v", 1, "-vf",
+                     f"scale=in_color_matrix={matrix},format=rgb24,crop=4:4:{x}:{y}",
                      "-f", "rawvideo", "-")
     return tuple(raw[:3])
 
@@ -872,7 +875,8 @@ class CommandLineTests(RenderTestCase):
         env = {key: value for key, value in os.environ.items()
                if key in ("PATH", "HOME", "TMPDIR", "SYSTEMROOT", "TEMP", "TMP")}
         for args in (
-            ("new", self.folder, self.a, self.b), ("move", self.folder, "shot-02", 1),
+            ("new", self.folder, self.a, self.b), ("analyze", self.folder),
+            ("sheet", self.folder), ("move", self.folder, "shot-02", 1),
             ("trim", self.folder, "shot-01", "--selesai", "0.8"), ("preview", self.folder),
             ("approve", self.folder), ("render", self.folder, "-o", self.out),
             ("show", self.folder),
@@ -886,7 +890,7 @@ class CommandLineTests(RenderTestCase):
     def test_no_network_or_new_packages_in_code(self):
         allowed = {"__future__", "argparse", "collections", "contextlib", "dataclasses",
                    "datetime", "director", "editor", "fractions", "hashlib", "json", "main",
-                   "math", "os", "pathlib", "re", "shutil", "sys", "tempfile", "typing", "uuid"}
+                   "math", "os", "pathlib", "re", "shutil", "statistics", "sys", "tempfile", "typing", "uuid"}
         for file in (ROOT / "studio.py", *(ROOT / "director").glob("*.py")):
             names = re.findall(r"^\s*(?:from|import) (\w+)", file.read_text("utf-8"), re.M)
             self.assertLessEqual(set(names), allowed, file.name)
@@ -927,6 +931,25 @@ class CommandLineTests(RenderTestCase):
         self.assertEqual((settings.warna.lut, settings.musik.file, settings.subtitle,
                           settings.target_lufs), (None, None, None, None))
         self.assertEqual((settings.warna.preset, self.board().shots[0].bisu), ("hangat", False))
+
+    def test_analysis_commands(self):
+        self.ok("new", self.folder, self.a, self.b)
+        self.ok("approve", self.folder)
+        before = self.board()
+        out = self.ok("analyze", self.folder)
+        self.assertRegex(out, r"V01-S1 +0\.00 - 2\.00 dtk +nilai +\d+ +bersuara")
+        self.assertIn("lembar-kontak", self.ok("sheet", self.folder))
+        self.assertEqual(self.board(), before)  # keduanya tidak mengubah storyboard
+        self.ok("auto", self.folder, "--durasi", "2", "--per-klip", 1)
+        after = self.board()
+        self.assertEqual((after.persetujuan, len(after.shots)), (None, 2))
+        self.assertAlmostEqual(sum(shot.durasi for shot in after.shots), 2, delta=0.1)
+        saved = json.loads((self.folder / pj.BACKUP_FILE).read_bytes())
+        self.assertEqual(sb.board_from_dict(saved), before)
+        self.ok("approve", self.folder)
+        self.ok("render", self.folder, "-o", self.out)
+        self.assertEqual(self.run_cli("auto", self.folder, "--durasi", "0")[0], 1)
+        self.assertEqual(self.board().shots, after.shots)
 
     def test_bad_input_changes_nothing(self):
         self.ok("new", self.folder, self.a)
@@ -991,6 +1014,298 @@ class CommandLineTests(RenderTestCase):
                 self.assertEqual(self.out.read_text(), "lama")
                 self.assertEqual((self.folder / pj.PROJECT_FILE).read_bytes(), before)
                 self.assertEqual(list(self.folder.glob("cache/*")), [])
+
+
+def join_parts(path, *parts, extra=()):
+    """Gabungkan beberapa gambar buatan 320x240 menjadi satu video."""
+    inputs = [arg for part in parts for arg in ("-f", "lavfi", "-i", part)]
+    ffmpeg_raw(*inputs, "-filter_complex", f"concat=n={len(parts)}:v=1,format=yuv420p",
+               "-c:v", "libx264", "-preset", "ultrafast", *extra, path)
+    return path
+
+
+BARS = "smptebars=s=320x240:r=25:d={},noise=alls=12:allf=t"
+MOTION = "testsrc2=s=320x240:r=25:d={}"
+FRACTAL = "mandelbrot=s=320x240:r=25:start_scale=0.5,trim=duration={},setpts=PTS-STARTPTS"
+BLACK = "color=black:s=320x240:r=25:d={}"
+
+
+class AnalysisTests(DirectorTestCase):
+    def test_relative_path(self):
+        relative = Path(os.path.relpath(self.a))
+        self.assertEqual(an.analyze_video(relative), an.analyze_video(self.a))
+
+    def test_scene_changes(self):
+        clip = join_parts(self.dir / "x.mp4", MOTION.format(2), BARS.format(3), FRACTAL.format(2))
+        scenes = an.analyze_video(clip).adegan
+        self.assertEqual([(s.mulai, s.selesai) for s in scenes], [(0, 2), (2, 5), (5, 7)])
+        self.assertTrue(all(scene.wakil and not scene.lanjutan for scene in scenes))
+
+    def test_camera_motion_is_not_a_scene_change(self):
+        still, pan = self.dir / "diam.png", self.dir / "geser.mp4"
+        ffmpeg_raw("-f", "lavfi", "-i", FRACTAL.replace("320x240", "1280x480").format(0.04),
+                   "-frames:v", 1, still)
+        ffmpeg_raw("-loop", 1, "-framerate", 25, "-t", 4, "-i", still, "-vf",
+                   "crop=320:240:x='480+470*sin(t*3)':y=100,format=yuv420p", pan)
+        self.assertEqual(len(an.analyze_video(pan).adegan), 1)
+
+    def test_split_scenes(self):
+        def spans(*args):
+            return [span for span, _ in an._split_scenes(*args)]
+        # Adegan di bawah satu detik digabung ke tetangganya.
+        self.assertEqual(spans([0.4, 3, 3.5, 7.8], [], 8), [(0, 3), (3, 8)])
+        # Adegan panjang dibagi, dan titik baginya digeser ke jeda hening.
+        self.assertEqual(an._split_scenes([], [(8.5, 9.5)], 16),
+                         [((0, 8.6), False), ((8.6, 16), True)])
+        self.assertEqual(spans([], [], 9), [(0, 9)])
+
+    def test_black_and_frozen_parts(self):
+        clip = join_parts(self.dir / "x.mp4", MOTION.format(2), BLACK.format(1),
+                          MOTION.format(2), "color=gray:s=320x240:r=25:d=3")
+        result = an.analyze_video(clip)
+        for start, end in ((2, 3), (5, 8)):
+            self.assertTrue(any(abs(a - start) < 0.1 and abs(b - end) < 0.1
+                                for a, b in result.cacat), result.cacat)
+        self.assertEqual(result.adegan[-1].nilai, 0)
+        bad = [frame for frame in result.frame if 2.1 < frame.waktu < 2.9 or frame.waktu > 5.1]
+        self.assertEqual({frame.nilai for frame in bad}, {0})
+
+    def test_quality_drops_for_blur_and_darkness(self):
+        def score(name, effect):
+            clip = self.dir / name
+            ffmpeg_raw("-f", "lavfi", "-i", "mandelbrot=s=1280x720:r=25:start_scale=0.5",
+                       "-t", 1, "-vf", f"{effect},format=yuv420p", "-preset", "ultrafast", clip)
+            return an.analyze_video(clip).adegan[0].nilai
+        good = score("baik.mp4", "null")
+        self.assertGreater(good, score("buram.mp4", "gblur=sigma=8") + 15)
+        self.assertGreater(good, score("gelap.mp4", "eq=brightness=-0.5") + 15)
+
+    def test_pauses(self):
+        clip = self.dir / "x.mp4"
+        ffmpeg_raw("-i", self.a, "-af", "volume=0:enable='between(t,0.8,1.3)'", "-c:v", "copy", clip)
+        result = an.analyze_video(clip)
+        self.assertEqual(len(result.jeda), 1)
+        self.assertAlmostEqual(result.jeda[0][0], 0.8, delta=0.1)
+        self.assertAlmostEqual(result.jeda[0][1], 1.3, delta=0.1)
+        self.assertTrue(result.adegan[0].bersuara)
+        silent = make_video(self.dir / "bisu.mp4", tone=None)
+        result = an.analyze_video(silent)
+        self.assertEqual((result.adegan[0].bersuara, result.jeda), (False, ()))
+
+    def test_snap(self):
+        pauses = [(1, 2), (5, 5.4)]
+        for point, expected in ((1.5, 1.5), (0.8, 1.1), (2.2, 1.9), (3.5, 3.5), (4.9, 5.1)):
+            with self.subTest(point):
+                self.assertAlmostEqual(an._snap(point, pauses, 0.4), expected)
+
+    def test_quick_mode_reads_keyframes_only(self):
+        clip = join_parts(self.dir / "x.mp4", MOTION.format(4), FRACTAL.format(4),
+                          "color=gray:s=320x240:r=25:d=4", extra=("-g", 50))
+        quick = an.analyze_video(clip, quick_above=1)
+        self.assertTrue(quick.cepat)
+        self.assertLess(len(quick.frame), len(an.analyze_video(clip).frame))
+        # Video 12 detik dibagi rata; pergantian di detik 4 dan 8 sengaja tidak dicari.
+        self.assertEqual([(s.mulai, s.selesai) for s in quick.adegan], [(0, 6), (6, 12)])
+        # Jarak 2 detik antar-keyframe bukan gambar beku; warna polos yang diam memang beku.
+        self.assertGreater(min(frame.nilai for frame in quick.frame if frame.waktu < 8), 30)
+        self.assertEqual(quick.cacat, ((8, 10),))
+
+    def test_unusual_sources(self):
+        """Tanpa indeks keyframe, fps rendah, tegak, dan HDR."""
+        clips = [make_video(self.dir / "a.ts"), make_video(self.dir / "b.mp4", fps=1, duration=3),
+                 self.b, solid(self.dir / "hdr.mp4", "gray", pixels="yuv420p10le", extra=(
+                     "-x264-params", "colorprim=bt2020:transfer=arib-std-b67:colormatrix=bt2020nc"))]
+        for clip in clips:
+            with self.subTest(clip.name):
+                result = an.analyze_video(clip)
+                duration = pj.inspect_video(clip).duration
+                self.assertFalse(result.rusak)
+                self.assertEqual((result.adegan[0].mulai, result.adegan[-1].selesai), (0, duration))
+
+    def test_damaged_video_is_marked(self):
+        good = make_video(self.dir / "utuh.mp4", "640x360", 4, 30, extra=("-crf", 5))
+        data = bytearray(good.read_bytes())
+        middle = len(data) // 2
+        data[middle:middle + 20000] = bytes(i * 37 % 256 for i in range(20000))
+        broken = self.dir / "rusak.mp4"
+        broken.write_bytes(data)
+        self.assertTrue(an.analyze_video(broken).rusak)
+        self.assertFalse(an.analyze_video(good).rusak)
+
+    def test_project_analysis_uses_cache(self):
+        project, log = self.new(), []
+        before = self.a.read_bytes()
+        first, _ = an.analyze_project(project, log.append)
+        self.assertEqual(len([line for line in log if "menganalisis" in line]), 2)
+        log.clear()
+        again, _ = an.analyze_project(project, log.append)
+        self.assertEqual(again, first)
+        self.assertEqual(len([line for line in log if "cache" in line]), 2)
+        for file in project.cache.glob("*.json"):
+            file.write_text("{")  # cache rusak dianggap tidak ada
+        self.assertEqual(an.analyze_project(project, log.append)[0], first)
+        self.assertGreater(tl.clean_cache(project), 0)
+        self.assertFalse(project.cache.exists())
+        self.assertEqual(self.a.read_bytes(), before)
+
+    def test_problem_videos_are_skipped_with_warning(self):
+        lost = Path(shutil.copy(self.b, self.dir / "asal.mp4"))
+        project = self.new(self.a, lost)
+        lost.unlink()
+        results, warnings = an.analyze_project(project, lambda text: None)
+        self.assertEqual((list(results), len(warnings)), (["V01"], 1))
+        tl.clean_cache(project)
+        with mock.patch.object(an, "analyze_video", side_effect=FFmpegError("gagal")):
+            with self.assertRaises(ValidationError):
+                an.analyze_project(project, lambda text: None)
+        with mock.patch.object(an, "_has_filter", return_value=False):
+            with self.assertRaisesRegex(ValidationError, "scdet"):
+                an.analyze_project(project, lambda text: None)
+
+
+def make_frame(time, score=80, pattern=0, motion=0.0):
+    return an.Frame(waktu=time, nilai=score, gerak=motion, pola=pattern)
+
+
+def make_analysis(*scenes, pauses=(), defects=(), damaged=False, rest=()):
+    """Analisis buatan. scenes berisi (mulai, selesai, nilai)."""
+    frames = [make_frame(start + i / 2, score, pattern=(1 << 8 * (number % 8 + 1)) - 1)
+              for number, (start, end, score) in enumerate(scenes)
+              for i in range(int((end - start) * 2))]
+    return an.Analysis(
+        adegan=tuple(
+            an.Scene(start, end, score, True, number in rest,
+                     tuple(f for f in frames if start <= f.waktu < end)[:1])
+            for number, (start, end, score) in enumerate(scenes)
+        ),
+        frame=tuple(frames), jeda=tuple(pauses), cacat=tuple(defects), cepat=False, rusak=damaged,
+    )
+
+
+class ArrangeTests(unittest.TestCase):
+    def setUp(self):
+        board = sb.Storyboard("uji", sb.Settings(320, 240, 25.0, fade_akhir=0.5))
+        for name in "abc":
+            board, _ = sb.add_source(board, sb.Source(f"{name}.mp4", 10, name, 20.0))
+        self.board = sb.add_shot(board, "V01")
+
+    def arrange(self, results, *args):
+        board, notes = an.arrange(self.board, results, *args)
+        self.assertEqual(board.pengaturan, self.board.pengaturan)
+        return [(s.sumber, round(s.mulai, 2), round(s.selesai, 2)) for s in board.shots], notes
+
+    def test_without_target_keeps_all_good_scenes(self):
+        results = {
+            "V01": make_analysis((0, 5, 80), (5, 9, 10), (9, 14, 70), (14, 20, 70), rest=(3,)),
+            "V02": make_analysis((0, 20, 90), damaged=True),
+            "V03": make_analysis((0, 6, 60), defects=((0, 2),)),
+        }
+        shots, notes = self.arrange(results)
+        self.assertEqual(shots, [("V01", 0, 5), ("V01", 9, 20), ("V03", 2, 6)])
+        self.assertEqual(len(notes), 2)
+
+    def test_target_gives_every_video_a_turn(self):
+        results = {
+            "V01": make_analysis((0, 10, 90), (10, 20, 95)),
+            "V02": make_analysis((0, 10, 40)),
+            "V03": make_analysis((0, 10, 60), (10, 20, 70)),
+        }
+        shots, notes = self.arrange(results, 9.0)
+        self.assertEqual([shot[0] for shot in shots], ["V01", "V02", "V03"])
+        self.assertAlmostEqual(sum(end - start for _, start, end in shots), 9, places=1)
+        self.assertEqual((shots[0][1] >= 10, shots[2][1] >= 10, notes), (True, True, []))
+
+    def test_target_longer_than_material(self):
+        shots, notes = self.arrange({"V01": make_analysis((0, 4, 80), (4, 5, 80))}, 30.0)
+        self.assertEqual(shots, [("V01", 0, 4), ("V01", 4, 5)])
+        self.assertIn("hanya cukup untuk 5.0 dari 30", notes[0])
+
+    def test_short_scene_gives_its_share_to_others(self):
+        self.assertEqual(an._share(9, [1, 10, 10]), [1, 4, 4])
+        self.assertEqual(an._share(100, [1, 2]), [1, 2])
+
+    def test_cut_moves_to_pause(self):
+        result = make_analysis((0, 10, 80), pauses=((3.0, 3.4), (6.6, 7.0)))
+        shots, _ = self.arrange({"V01": result}, 3.0)
+        self.assertEqual(shots, [("V01", 3.3, 6.7)])
+
+    def test_window_prefers_better_frames(self):
+        result = make_analysis((0, 10, 80))
+        frames = tuple(replace(f, nilai=95 if f.waktu >= 6 else 30) for f in result.frame)
+        start, end = an._best_window(result.adegan[0], replace(result, frame=frames), 3)
+        self.assertTrue(start >= 6 and end <= 10)
+
+    def test_nothing_usable(self):
+        for results in ({"V01": make_analysis((0, 5, 5))},
+                        {"V01": make_analysis((0, 5, 80), damaged=True)}):
+            with self.assertRaises(ValidationError):
+                self.arrange(results)
+        for args in ((0,), (float("nan"),), (10.0, 0)):
+            with self.subTest(args), self.assertRaises(ValidationError):
+                self.arrange({"V01": make_analysis((0, 5, 80))}, *args)
+
+
+class FrameTests(RenderTestCase):
+    def test_pick_frames_per_scene(self):
+        calm = [make_frame(i / 2, 50 + i) for i in range(6)]
+        self.assertEqual(an._pick_frames(calm), (calm[-1],))
+        busy = [make_frame(i / 2, 90, pattern=(1 << i * 9) - 1, motion=30) for i in range(6)]
+        self.assertEqual(len(an._pick_frames(busy)), 2)
+        self.assertEqual(an._pick_frames([]), ())
+
+    def test_similar_frames_are_shown_once(self):
+        result = make_analysis((0, 5, 80), (5, 10, 80))
+        second = replace(result.adegan[1], wakil=result.adegan[0].wakil)
+        picks, similar = fr.pick_frames({"V01": replace(result, adegan=(result.adegan[0], second))})
+        self.assertEqual([pick.label for pick in picks], ["V01-S1"])
+        self.assertEqual(similar, {"V01-S2": "V01-S1"})
+
+    def test_limit_keeps_every_video(self):
+        long = make_analysis(*((i * 2, i * 2 + 2, 80) for i in range(8)))
+        picks, _ = fr.pick_frames({"V01": long, "V02": make_analysis((0, 2, 80))}, limit=4)
+        self.assertEqual([pick.sumber for pick in picks], ["V01"] * 3 + ["V02"])
+        self.assertEqual((picks[0].label, picks[2].label), ("V01-S1", "V01-S8"))
+
+    def test_sheets(self):
+        red = solid(self.dir / "merah.mp4", "red")
+        tall = solid(self.dir / "biru.mp4", "blue", "240x320")
+        stream = make_video(self.dir / "c.ts")
+        project = self.new(red, tall, stream)
+        results = {source_id: make_analysis((0, 1, 80)) for source_id in ("V01", "V02", "V03")}
+        folder = project.folder / fr.SHEET_FOLDER
+        folder.mkdir()
+        old, own = folder / "tegak-09.jpg", folder / "catatan.txt"
+        for file in (old, own):
+            file.write_text("lama")
+        sheets = fr.make_sheets(project, results)
+        self.assertEqual([sheet.name for sheet in sheets], ["tegak-01.jpg", "mendatar-01.jpg"])
+        self.assertEqual({file.name for file in folder.iterdir()},
+                         {"tegak-01.jpg", "mendatar-01.jpg", "catatan.txt"})
+        sizes = [(ffmpeg.probe(s).width, ffmpeg.probe(s).height) for s in sheets]
+        self.assertEqual(sizes, [(1260, 896), (896, 1260)])
+        self.assert_color(pixel(sheets[1], None, 224, 126, "bt601"), (253, 0, 0), delta=25)
+        self.assert_color(pixel(sheets[0], None, 126, 224, "bt601"), (0, 0, 253), delta=25)
+        # Label putih di kotak hitam pada pojok kiri atas.
+        raw = ffmpeg_raw("-i", sheets[1], "-vf", "crop=90:36:4:4,format=gray", "-f", "rawvideo", "-")
+        self.assertTrue(max(raw) > 220 and min(raw) < 40)
+
+    def test_many_frames_make_more_sheets(self):
+        project = self.new(self.a)
+        result = make_analysis(*((i / 8, i / 8 + 0.5, 80) for i in range(8)))
+        frames = [replace(make_frame(i / 8), pola=((1 << 6) - 1) << i * 5) for i in range(12)]
+        scenes = tuple(replace(result.adegan[0], wakil=(frame,)) for frame in frames)
+        sheets = fr.make_sheets(project, {"V01": replace(result, adegan=scenes)})
+        self.assertEqual([s.name for s in sheets], ["mendatar-01.jpg", "mendatar-02.jpg"])
+
+    def test_failed_sheet_keeps_old_ones(self):
+        project = self.new(self.a)
+        results, _ = an.analyze_project(project, lambda text: None)
+        sheet, = fr.make_sheets(project, results)
+        before = sheet.read_bytes()
+        with mock.patch.object(ffmpeg, "render", side_effect=FFmpegError("gagal")):
+            with self.assertRaises(FFmpegError):
+                fr.make_sheets(project, results)
+        self.assertEqual(sheet.read_bytes(), before)
 
 
 if __name__ == "__main__":

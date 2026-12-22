@@ -9,7 +9,7 @@ from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 
-from director import __version__, timeline
+from director import __version__, analysis, frames, timeline
 from director import project as pj
 from director import storyboard as sb
 from editor import ffmpeg
@@ -132,6 +132,46 @@ def _file(project: pj.Project, value: str, extensions: Sequence[str] | None = No
     if value == NONE:
         return None
     return pj.to_location(project.folder, check_input_file(value, extensions))
+
+
+def analyze(project: pj.Project) -> dict[str, analysis.Analysis]:
+    results, warnings = analysis.analyze_project(project, report)
+    for warning in warnings:
+        print(f"Peringatan: {warning}", file=sys.stderr)
+    return results
+
+
+def run_analyze(args: argparse.Namespace) -> None:
+    results = analyze(pj.open_project(args.proyek))
+    for source_id, result in results.items():
+        note = (
+            " (video panjang: dibagi rata, pergantian adegan tidak dideteksi)"
+            if result.cepat else ""
+        )
+        print(f"\n{source_id}{note}")
+        for index, scene in enumerate(result.adegan):
+            print(f"  {analysis.scene_label(source_id, index):8s} {scene.mulai:8.2f} - "
+                  f"{scene.selesai:.2f} dtk  nilai {scene.nilai:3d}  "
+                  f"{'bersuara' if scene.bersuara else 'hening'}")
+        for start, end in result.cacat:
+            print(f"  Hitam atau beku: {start:.2f} - {end:.2f} dtk")
+
+
+def run_auto(args: argparse.Namespace) -> None:
+    project = pj.open_project(args.proyek)
+    target = None if args.durasi is None else parse_time(args.durasi)
+    board, notes = analysis.arrange(project.board, analyze(project), target, args.per_klip)
+    project = pj.save_project(project, board)
+    for note in notes:
+        print(f"Catatan: {note}", file=sys.stderr)
+    show(project)
+    print(f"\nSusunan sebelumnya disimpan di {pj.BACKUP_FILE}.")
+
+
+def run_sheet(args: argparse.Namespace) -> None:
+    project = pj.open_project(args.proyek)
+    for sheet in frames.make_sheets(project, analyze(project)):
+        print(f"Selesai: {sheet}")
 
 
 def run_relink(args: argparse.Namespace) -> None:
@@ -264,6 +304,16 @@ def build_parser() -> argparse.ArgumentParser:
     change.add_argument("--volume", type=float, help="volume klip dalam dB, misalnya -5")
     change.add_argument("--bisu", choices=("ya", "tidak"))
     change.add_argument("--catatan")
+
+    add("analyze", "nilai adegan, ketajaman, cahaya, dan suara tiap video", run_analyze)
+
+    auto = add("auto", "susun ulang klip otomatis dari hasil analisis, tanpa AI", run_auto)
+    auto.add_argument("--durasi", help="target durasi, misalnya 30 atau 01:00 "
+                                       "(default: pakai semua adegan yang layak)")
+    auto.add_argument("--per-klip", type=float, default=3.0,
+                      help="perkiraan detik per klip bila memakai --durasi (default: 3)")
+
+    add("sheet", "buat lembar kontak berisi gambar tiap adegan", run_sheet)
 
     link = add("relink", "tunjuk lokasi baru video yang dipindah", run_relink)
     link.add_argument("sumber", help="ID sumber seperti V01")
