@@ -1,0 +1,3 @@
+# Versi 0.1.0 hanya memakai pustaka standar Python (3.10 atau lebih baru).
+# FFmpeg diinstal terpisah sebagai program sistem; lihat README.md.
+# Tambahkan paket Python di bawah ini bila nanti dibutuhkan.

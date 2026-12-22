@@ -1,0 +1,87 @@
+# Bahan mentah dan hasil render
+assets/*
+!assets/.gitkeep
+output/*
+!output/.gitkeep
+
+# Video (*.ts di sini berarti MPEG-TS, bukan TypeScript)
+*.[mM][pP]4
+*.[mM]4[vV]
+*.[mM][oO][vV]
+*.[mM][kK][vV]
+*.[wW][eE][bB][mM]
+*.[aA][vV][iI]
+*.[wW][mM][vV]
+*.[fF][lL][vV]
+*.[fF]4[vV]
+*.[mM][pP][gG]
+*.[mM][pP][eE][gG]
+*.[mM]2[vV]
+*.[vV][oO][bB]
+*.3[gG][pP]
+*.3[gG]2
+*.[tT][sS]
+*.[mM][tT][sS]
+*.[mM]2[tT][sS]
+*.[mM][xX][fF]
+*.[oO][gG][vV]
+*.[bB][rR][aA][wW]
+*.[rR]3[dD]
+
+# Audio
+*.[mM][pP]3
+*.[wW][aA][vV]
+*.[mM]4[aA]
+*.[fF][lL][aA][cC]
+*.[aA][aA][cC]
+*.[oO][gG][gG]
+*.[oO][pP][uU][sS]
+*.[wW][mM][aA]
+*.[aA][iI][fF]
+*.[aA][iI][fF][fF]
+*.[aA][cC]3
+*.[mM][kK][aA]
+*.[aA][mM][rR]
+
+# Gambar, kecuali untuk dokumentasi
+*.[pP][nN][gG]
+*.[jJ][pP][gG]
+*.[jJ][pP][eE][gG]
+*.[gG][iI][fF]
+*.[wW][eE][bB][pP]
+*.[bB][mM][pP]
+*.[tT][iI][fF]
+*.[tT][iI][fF][fF]
+*.[hH][eE][iI][cC]
+*.[pP][sS][dD]
+!docs/images/*
+
+# Rahasia
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.p12
+*.pfx
+id_rsa*
+id_ed25519*
+*credentials*.json
+*secret*.json
+*secret*.yaml
+*secret*.yml
+*secret*.toml
+service-account*.json
+token.json
+token.txt
+cookies.txt
+.netrc
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Indeks codebase-memory-mcp
+.codebase-memory/
