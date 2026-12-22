@@ -18,8 +18,42 @@ function make(tag, props = {}, ...children) {
   return node;
 }
 
-function setImage(image, url) {
-  if (image.getAttribute("src") !== url) image.src = url;
+// Browser hanya membuka enam koneksi sekaligus. Gambar diantrekan tiga-tiga, dan baru
+// saat terlihat, agar tombol tidak ikut menunggu gambar.
+const waiting = [];
+let loading = 0;
+const watcher = new IntersectionObserver((entries) => {
+  for (const entry of entries) {
+    if (!entry.isIntersecting) continue;
+    watcher.unobserve(entry.target);
+    waiting.push(entry.target);
+  }
+  loadImages();
+}, { rootMargin: "200px" });
+
+function setImage(image, url, isUrgent = false) {
+  if (image.dataset.url === url) return;
+  image.dataset.url = url;
+  if (isUrgent) {
+    waiting.unshift(image);
+    loadImages();
+  } else {
+    watcher.observe(image);
+  }
+}
+
+function loadImages() {
+  while (waiting.length && loading < 3) {
+    const image = waiting.shift();
+    if (!image.isConnected || image.getAttribute("src") === image.dataset.url) continue;
+    if (!image.onload) loading += 1; // bila masih memuat gambar lama, jatahnya dipakai lagi
+    image.onload = image.onerror = () => {
+      image.onload = image.onerror = null;
+      loading -= 1;
+      loadImages();
+    };
+    image.src = image.dataset.url;
+  }
 }
 
 // Daftar hanya digambar ulang bila isinya berubah, agar pembaruan berkala saat ada
@@ -53,12 +87,14 @@ async function request(path, body) {
   if (!response.ok) {
     const error = new Error(data.kesalahan || "Permintaan gagal.");
     error.isConflict = response.status === 409;
+    error.fix = data.perbaikan;
     throw error;
   }
   return data;
 }
 
 // Perintah dikirim satu per satu, agar tiap edit memakai versi terbaru.
+// Hasilnya {ok, notes, error}.
 function send(path, body = {}) {
   queue = queue.then(async () => {
     const wait = setTimeout(() => {
@@ -69,10 +105,12 @@ function send(path, body = {}) {
       const next = await request(path, { ...body, versi: state.versi });
       showError("");
       apply(next);
+      return { ok: true, notes: next.catatan };
     } catch (error) {
       if (error.isConflict) await refresh();
       else draw(); // kembalikan isian ke nilai yang tersimpan
       showError(error.message);
+      return { ok: false, error };
     } finally {
       clearTimeout(wait);
       document.body.classList.remove("busy");
@@ -82,6 +120,7 @@ function send(path, body = {}) {
 }
 
 const edit = (aksi, data = {}) => send("/api/edit", { aksi, data });
+const tell = (aksi, data = {}) => send("/api/cerita", { aksi, data });
 const start = (jenis, extra = {}) => send("/api/mulai", { jenis, ...extra });
 
 async function refresh() {
@@ -118,18 +157,19 @@ function draw() {
   $("setujui").textContent = state.disetujui ? "Sudah disetujui" : "Setujui";
   $("render").disabled = running || !state.disetujui;
   $("render").title = state.disetujui ? "" : "Setujui storyboard dulu";
-  $("analisis").disabled = $("otomatis").disabled = running;
+  $("analisis").disabled = $("otomatis").disabled = $("minta-1").disabled = running;
   drawJob();
   drawClips();
   drawEditor();
   drawPreview();
   drawSettings();
   drawSources();
+  drawStory();
 }
 
 const JOB_NAMES = {
   preview: "Membuat pratinjau", render: "Merender hasil akhir",
-  analyze: "Menganalisis adegan", auto: "Menyusun otomatis",
+  analyze: "Menganalisis adegan", auto: "Menyusun otomatis", ask: "Membuat permintaan 1",
 };
 
 function drawJob() {
@@ -157,7 +197,7 @@ function drawClips() {
   $("kosong").hidden = state.shots.length > 0;
   list.replaceChildren(...state.shots.map((shot, index) => {
     const source = names[shot.sumber];
-    const image = make("img", { alt: "", loading: "lazy", draggable: false });
+    const image = make("img", { alt: "", draggable: false });
     if (source.status === "ada") setImage(image, frameUrl(shot.sumber, shot.mulai));
     const card = make("button", { type: "button", className: "card" }, image,
       make("strong", { textContent: `${index + 1}. ${shot.id}` }),
@@ -247,8 +287,8 @@ function drawEditor() {
   $("maju").disabled = index === 0;
   $("mundur").disabled = index === state.shots.length - 1;
   if (source.status === "ada") {
-    setImage($("gambar-mulai"), frameUrl(shot.sumber, shot.mulai));
-    setImage($("gambar-selesai"), frameUrl(shot.sumber, shot.selesai));
+    setImage($("gambar-mulai"), frameUrl(shot.sumber, shot.mulai), true);
+    setImage($("gambar-selesai"), frameUrl(shot.sumber, shot.selesai), true);
   }
 }
 
@@ -256,7 +296,8 @@ function drawPreview() {
   const info = state.pratinjau;
   const video = $("pratinjau");
   video.hidden = !info;
-  if (info) setImage(video, `/pratinjau.mp4?v=${info.ubah}`);
+  const url = info && `/pratinjau.mp4?v=${info.ubah}`;
+  if (url && video.getAttribute("src") !== url) video.src = url;
   const text = !info ? "Belum ada pratinjau. Pratinjau dibuat dalam 540p agar cepat."
     : info.cocok === null ? "Pratinjau ini dari sesi sebelumnya, jadi mungkin belum memuat perubahan terakhir."
     : info.cocok ? "Pratinjau ini sesuai dengan storyboard sekarang."
@@ -294,9 +335,10 @@ function drawSettings() {
 }
 
 function drawSources() {
-  if (isSame("sumber", state.sumber)) return;
+  const notes = state.cerita.catatan || {};
+  if (isSame("sumber", state.sumber, notes)) return;
   $("sumber").replaceChildren(...state.sumber.map((source) => {
-    const image = make("img", { alt: "", loading: "lazy" });
+    const image = make("img", { alt: "" });
     const isReady = source.status === "ada";
     if (isReady) setImage(image, frameUrl(source.id, source.durasi / 2));
     const details = make("div", {}, make("strong", { textContent: `${source.id} ${source.nama}` }),
@@ -315,9 +357,96 @@ function drawSources() {
       buttons.append(add(`${scene.label}: ${seconds(scene.selesai - scene.mulai)} dtk, nilai ${scene.nilai}`,
         { mulai: scene.mulai, selesai: Math.min(scene.selesai, source.durasi) }));
     }
-    details.append(buttons);
+    details.append(buttons, ...noteFields(source, notes[source.id] || { teks: "", ucapan: 0 }));
     return make("li", { className: "source" }, image, details);
   }));
+}
+
+function noteFields(source, note) {
+  const text = make("input", { type: "text", maxLength: 500, value: note.teks,
+    placeholder: "siapa, di mana, atau apa yang dibicarakan" });
+  text.addEventListener("change", () => tell("catatan", { sumber: source.id, teks: text.value }));
+  const file = make("input", { type: "file", accept: ".srt,.vtt" });
+  file.addEventListener("change", async () => {
+    if (file.files.length) {
+      const content = await file.files[0].text();
+      tell("catatan", { sumber: source.id, ucapan: content || " tidak terbaca " });
+    }
+  });
+  const fields = [make("label", {}, "Catatan untuk AI", text),
+    make("label", {}, note.ucapan ? `Ucapan: ${note.ucapan} baris. Ganti file .srt atau .vtt`
+      : "Ucapan dari file .srt atau .vtt (opsional)", file)];
+  if (note.ucapan) {
+    const clear = make("button", { type: "button", textContent: "Hapus ucapan" });
+    clear.addEventListener("click", () => tell("catatan", { sumber: source.id, ucapan: "" }));
+    fields.push(make("div", { className: "row" }, clear));
+  }
+  return [make("details", { open: Boolean(note.teks || note.ucapan) },
+    make("summary", { textContent: "Keterangan untuk AI" }), ...fields)];
+}
+
+function drawStory() {
+  const story = state.cerita;
+  $("cerita-kesalahan").textContent = story.kesalahan || "";
+  $("cerita-isi").hidden = Boolean(story.kesalahan);
+  if (story.kesalahan) return;
+  drawScenePicker(story);
+  const [first, second] = story.permintaan;
+  $("kiriman-1").hidden = !first;
+  $("tempel").hidden = !first;
+  $("teks-1").value = first || "";
+  $("teks-2").value = second || "";
+  $("kiriman-2").hidden = !second;
+  $("folder-permintaan").textContent = story.folder;
+  $("minta-1").textContent = first ? "Buat ulang permintaan 1" : "Buat permintaan 1";
+  $("label-jawaban").textContent =
+    `Tempel jawaban AI untuk permintaan ${second ? "2 (atau 1 bila diulang)" : "1"} di sini`;
+  if (!isSame("lembar", story.lembar)) {
+    $("lembar").replaceChildren(...story.lembar.map(([name, changed]) => {
+      const url = `/lembar/${name}?v=${changed}`;
+      return make("a", { href: url, download: name }, make("img", { src: url, alt: `Lembar kontak ${name}` }),
+        `Unduh ${name}`);
+    }));
+  }
+  $("langkah-2").hidden = !story.temuan;
+  if (story.temuan && !isSame("temuan", story.temuan, story.pilihan)) drawFindings(story);
+}
+
+function drawScenePicker(story) {
+  const scenes = state.sumber.filter((source) => source.status === "ada")
+    .flatMap((source) => (source.adegan || []).map((scene) => ({ ...scene, sumber: source.id })));
+  $("cerita-petunjuk").textContent = scenes.length
+    ? "Hilangkan centang pada adegan yang tidak boleh dikirim, misalnya yang memuat wajah atau plat nomor."
+    : "Tekan Analisis adegan dulu bila ingin memilih adegan yang boleh dikirim.";
+  if (isSame("adegan", scenes, story.dicoret)) return;
+  $("pilih-adegan").replaceChildren(...scenes.map((scene) => {
+    const box = make("input", { type: "checkbox", checked: !story.dicoret.includes(scene.label),
+      value: scene.label });
+    const image = make("img", { alt: "" });
+    setImage(image, frameUrl(scene.sumber, scene.gambar));
+    return make("label", {}, image,
+      make("span", {}, box, scene.label));
+  }));
+}
+
+function drawFindings(story) {
+  const found = story.temuan;
+  const choice = story.pilihan;
+  $("saran-jenis").textContent =
+    `Saran AI: ${found.jenis} (keyakinan ${found.keyakinan}). ${found.alasan_jenis}`;
+  $("kurang").replaceChildren(...found.kurang.map((text) => make("li", { textContent: `Kurang: ${text}` })));
+  const picked = choice ? Math.max(found.gaya.findIndex((style) => style.nama === choice.gaya.nama), 0) : 0;
+  $("gaya").replaceChildren(make("legend", { textContent: "Gaya" }), ...found.gaya.map((style, index) => {
+    const radio = make("input", { type: "radio", name: "gaya", value: index + 1, checked: index === picked });
+    radio.addEventListener("change", () => { $("durasi-cerita").value = style.durasi; });
+    return make("label", {}, radio, `${style.nama}: ${style.tempo} dtk per klip, warna ${style.warna}, ` +
+      `total ${style.durasi} dtk, musik ${style.musik || "bebas"}`);
+  }));
+  $("jenis").replaceChildren(...story.jenis.map((name) => make("option", { value: name, textContent: name })));
+  $("jenis").value = choice ? choice.jenis : found.jenis;
+  $("durasi-cerita").value = choice ? choice.durasi : found.gaya[0].durasi;
+  $("arahan").value = choice ? choice.arahan : "";
+  $("boleh-ulang").checked = Boolean(choice && choice.boleh_ulang);
 }
 
 // --- Tombol dan isian ---
@@ -347,7 +476,7 @@ for (const name of ["mulai", "selesai"]) {
     const time = Number(event.target.value);
     $(name).value = time;
     clearTimeout(wait);
-    wait = setTimeout(() => setImage($(`gambar-${name}`), frameUrl(shot.sumber, time)), 120);
+    wait = setTimeout(() => setImage($(`gambar-${name}`), frameUrl(shot.sumber, time), true), 120);
   });
 }
 onChange("volume", (field) => edit("klip", { id: selected, volume_db: number(field) }));
@@ -375,6 +504,39 @@ $("setujui").addEventListener("click", () => edit("setujui"));
 $("buat-pratinjau").addEventListener("click", () => start("preview"));
 $("analisis").addEventListener("click", () => start("analyze"));
 $("otomatis").addEventListener("click", () => start("auto", { durasi: number($("target")) }));
+$("minta-1").addEventListener("click", () => start("ask", {
+  coret: [...$("pilih-adegan").querySelectorAll("input:not(:checked)")].map((box) => box.value),
+}));
+$("minta-2").addEventListener("click", () => tell("gaya", {
+  gaya: Number($("gaya").querySelector("input:checked").value), jenis: $("jenis").value,
+  durasi: number($("durasi-cerita")), arahan: $("arahan").value, boleh_ulang: $("boleh-ulang").checked,
+}));
+$("kirim-jawaban").addEventListener("click", async () => {
+  const clips = JSON.stringify(state.shots);
+  const result = await tell("jawaban", { teks: $("jawaban").value });
+  $("perbaikan").hidden = result.ok || !result.error.fix;
+  $("teks-perbaikan").value = (!result.ok && result.error.fix) || "";
+  $("hasil-jawaban").textContent = "";
+  if (!result.ok) return;
+  $("jawaban").value = "";
+  $("hasil-jawaban").textContent = [JSON.stringify(state.shots) === clips
+    ? "Jawaban diterima." : "Storyboard sudah diganti dengan susunan AI. Tekan Urungkan untuk kembali.",
+    ...result.notes].join("\n");
+});
+for (const button of document.querySelectorAll("[data-copy]")) {
+  const label = button.textContent;
+  button.addEventListener("click", async () => {
+    const field = $(button.dataset.copy);
+    field.select();
+    try {
+      await navigator.clipboard.writeText(field.value);
+      button.textContent = "Tersalin";
+    } catch {
+      button.textContent = "Tekan Ctrl+C untuk menyalin";
+    }
+    setTimeout(() => { button.textContent = label; }, 2000);
+  });
+}
 $("render").addEventListener("click", () => {
   if (state.hasil && !confirm("Hasil render sebelumnya akan diganti. Lanjutkan?")) return;
   start("render", { timpa: Boolean(state.hasil) });

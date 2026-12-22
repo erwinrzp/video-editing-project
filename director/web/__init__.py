@@ -21,6 +21,7 @@ import tempfile
 import threading
 from collections import OrderedDict
 from collections.abc import Callable
+from dataclasses import asdict
 from datetime import datetime
 from http import HTTPStatus
 from http.cookies import CookieError, SimpleCookie
@@ -33,9 +34,11 @@ from urllib.parse import parse_qs, urlsplit
 from editor.color import PRESETS
 from editor.errors import EditorError, ValidationError
 
-from .. import analysis, timeline
+from .. import analysis, story, timeline
 from .. import project as pj
 from .. import storyboard as sb
+from ..ai import manual
+from ..ai.base import AnswerError
 from ..frames import extract_frame
 
 HOST = "127.0.0.1"
@@ -48,8 +51,10 @@ _STATIC = {
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
     "/style.css": ("style.css", "text/css; charset=utf-8"),
 }
-_MAX_BODY = 64 * 1024
+_MAX_BODY = 2 * 1024 * 1024  # jawaban AI dan file ucapan bisa panjang
 _MAX_UNDO = 50
+_LABEL = re.compile(r"V\d+-S\d+")
+_SHEET = re.compile(r"/lembar/((?:tegak|mendatar)-\d{2}\.jpg)")
 _MAX_FRAMES = 400  # gambar kecil yang disimpan di memori
 _FRAME_SIZES = {"tegak": (270, 480), "mendatar": (480, 270)}
 _HEADERS = {
@@ -191,7 +196,36 @@ class Review:
                 },
                 "hasil": self._media(result),
                 "pekerjaan": self._job and self._job.to_dict(),
+                "cerita": self._story(),
             }
+
+    def _story(self) -> dict[str, Any]:
+        """Keadaan mode salin manual. Masalah di sini tidak menutup halaman lain."""
+        try:
+            state = story.load_story(self.folder)
+            found = state.temuan
+            return {
+                "catatan": {
+                    key: {"teks": note.teks, "ucapan": len(note.ucapan)}
+                    for key, note in state.catatan.items()
+                },
+                "dicoret": list(state.dicoret),
+                "permintaan": [
+                    manual.read_request(self.folder, step) if code else None
+                    for step, code in ((1, state.kode_analisis), (2, state.kode_storyboard))
+                ],
+                "folder": str(self.folder / manual.REQUEST_FOLDER),
+                "lembar": sorted(
+                    [file.name, file.stat().st_mtime_ns // 1_000_000]
+                    for file in (self.folder / manual.REQUEST_FOLDER).glob("*.jpg")
+                    if _SHEET.fullmatch(f"/lembar/{file.name}")
+                ) if state.kode_analisis else [],
+                "temuan": found and {**asdict(found), "gaya": [asdict(s) for s in found.gaya]},
+                "pilihan": state.pilihan and asdict(state.pilihan),
+                "jenis": list(story.load_kinds()),
+            }
+        except (EditorError, OSError) as error:
+            return {"kesalahan": str(error)}
 
     def _open(self) -> pj.Project:
         project = pj.open_project(self.folder)
@@ -226,7 +260,8 @@ class Review:
         result = analysis._load(project.cache, key)
         return result and [
             {"label": analysis.scene_label(source_id, index), "mulai": scene.mulai,
-             "selesai": scene.selesai, "nilai": scene.nilai}
+             "selesai": scene.selesai, "nilai": scene.nilai,
+             "gambar": scene.wakil[0].waktu if scene.wakil else scene.mulai}
             for index, scene in enumerate(result.adegan)
         ]
 
@@ -236,10 +271,7 @@ class Review:
         """Terapkan satu edit. versi harus sama dengan yang terakhir dilihat pengguna."""
         with self._lock:
             project = self._open()
-            if request.get("versi") != self._last_version:
-                raise ConflictError("Storyboard sudah berubah di tempat lain. Halaman dimuat ulang.")
-            if self._job is not None and self._job.is_running and self._job.kind == "auto":
-                raise ConflictError("Tunggu sampai penyusunan otomatis selesai.")
+            self._check_free(request, "auto")
             action = request.get("aksi")
             if action == "urungkan":
                 if not self._undo:
@@ -251,6 +283,55 @@ class Review:
             if board != project.board:
                 self._save(project, board)
                 self._push_undo(project.board)
+
+    def _check_free(self, request: dict[str, Any], *blocking: str) -> None:
+        if request.get("versi") != self._last_version:
+            raise ConflictError("Storyboard sudah berubah di tempat lain. Halaman dimuat ulang.")
+        if self._job is not None and self._job.is_running and self._job.kind in blocking:
+            raise ConflictError("Tunggu sampai pekerjaan yang berjalan selesai.")
+
+    def tell_story(self, request: dict[str, Any]) -> list[str]:
+        """Satu langkah mode salin manual. Kembalikan catatan untuk pengguna."""
+        with self._lock:
+            project = self._open()
+            self._check_free(request, "auto", "ask")
+            action, data = request.get("aksi"), request.get("data")
+            if not isinstance(data, dict):
+                raise ValidationError("Data harus berupa objek.")
+            state = story.load_story(self.folder)
+            notes: list[str] = []
+            if action == "catatan":
+                for name in ("sumber", "teks", "ucapan"):
+                    if not isinstance(data.get(name), (str, type(None))):
+                        raise ValidationError(f"Bagian {name} harus berupa teks.")
+                state = story.set_note(
+                    project.board, state, data.get("sumber"), data.get("teks"), data.get("ucapan")
+                )
+            elif action == "gaya":
+                if state.temuan is None:
+                    raise ValidationError("Masukkan jawaban permintaan 1 dulu.")
+                choice = story.pick_style(
+                    state.temuan, data.get("gaya"), data.get("jenis"), data.get("durasi"),
+                    data.get("arahan", ""), data.get("boleh_ulang", False),
+                )
+                state, letter = story.ask_storyboard(
+                    project, state, analysis.load_results(project), choice
+                )
+                manual.write_request(self.folder, letter)
+            elif action == "jawaban":
+                text = data.get("teks")
+                if not isinstance(text, str) or len(text) > manual.MAX_ANSWER:
+                    raise ValidationError("Jawaban harus berupa teks dan tidak terlalu panjang.")
+                state, board, notes = story.take_answer(
+                    project, state, analysis.load_results(project), text
+                )
+                if board is not None and board != project.board:
+                    self._save(project, board)
+                    self._push_undo(project.board)
+            else:
+                raise ValidationError("Aksi tidak dikenal.")
+            story.save_story(self.folder, state)
+            return notes
 
     def _save(self, project: pj.Project, board: sb.Storyboard) -> None:
         self._last_version = _version(pj.save_project(project, board))
@@ -280,6 +361,13 @@ class Review:
 
             if kind in ("preview", "analyze"):
                 args = [kind, folder]
+            elif kind == "ask":
+                labels = request.get("coret")
+                if not isinstance(labels, list) or not all(
+                    isinstance(label, str) and _LABEL.fullmatch(label) for label in labels
+                ):
+                    raise ValidationError("Daftar adegan yang dicoret tidak terbaca.")
+                args = ["ask", folder, "--coret", *labels]
             elif kind == "auto":
                 length = request.get("durasi")
                 args = ["auto", folder]
@@ -437,6 +525,8 @@ class _Handler(BaseHTTPRequestHandler):
             self._answer(lambda: None)
         elif url.path == "/gambar":
             self._send_frame(query)
+        elif match := _SHEET.fullmatch(url.path):
+            self._send_sheet(match[1])
         elif url.path in ("/pratinjau.mp4", "/hasil.mp4"):
             name = timeline.PREVIEW_FILE if url.path == "/pratinjau.mp4" else RESULT_FILE
             self._send_video(self.server.review.folder / name)
@@ -469,6 +559,8 @@ class _Handler(BaseHTTPRequestHandler):
         path = urlsplit(self.path).path
         if path == "/api/edit":
             self._answer(lambda: review.edit(data))
+        elif path == "/api/cerita":
+            self._answer(lambda: review.tell_story(data))
         elif path == "/api/mulai":
             self._answer(lambda: review.start(data))
         elif path == "/api/hentikan":
@@ -510,17 +602,28 @@ class _Handler(BaseHTTPRequestHandler):
 
     # Jawaban
 
-    def _answer(self, action: Callable[[], None]) -> None:
+    def _answer(self, action: Callable[[], list[str] | None]) -> None:
         """Jalankan aksi, lalu kirim keadaan terbaru."""
         review = self.server.review
         try:
-            action()
-            body, status = review.state(), HTTPStatus.OK
+            notes = action()
+            body, status = {**review.state(), "catatan": notes or []}, HTTPStatus.OK
         except ConflictError as error:
             body, status = {"kesalahan": str(error)}, HTTPStatus.CONFLICT
+        except AnswerError as error:
+            body = {"kesalahan": str(error), "perbaikan": error.perbaikan}
+            status = HTTPStatus.BAD_REQUEST
         except EditorError as error:
             body, status = {"kesalahan": str(error)}, HTTPStatus.BAD_REQUEST
         self._send(status, json.dumps(body, ensure_ascii=False).encode(), "application/json")
+
+    def _send_sheet(self, name: str) -> None:
+        try:
+            image = (self.server.review.folder / manual.REQUEST_FOLDER / name).read_bytes()
+        except OSError:
+            self._error(HTTPStatus.NOT_FOUND, "Gambar tidak ditemukan.")
+            return
+        self._send(HTTPStatus.OK, image, "image/jpeg")
 
     def _send_frame(self, query: dict[str, list[str]]) -> None:
         try:

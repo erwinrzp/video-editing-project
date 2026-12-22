@@ -67,11 +67,11 @@ Lihat semua opsi dengan `python main.py <perintah> --help`.
   lambat, karena dibaca dari awal supaya hasilnya tepat.
 - Kode keluar: `0` berhasil, `1` error, `2` argumen salah, `130` atau `143` dihentikan.
 
-## Editor proyek (v0.2.0, tahap 1 sampai 3)
+## Editor proyek (v0.2.0, tahap 1 sampai 4)
 
 `studio.py` menyusun banyak klip menjadi satu video lewat storyboard yang bisa disimpan dan
-dibuka kembali. Semuanya berjalan di komputer sendiri: tanpa AI, tanpa API key, dan tanpa
-internet. Video asli hanya dibaca. Semua perintah `main.py` di atas tetap sama.
+dibuka kembali. Semuanya berjalan di komputer sendiri, tanpa API key dan tanpa internet.
+Bantuan AI bersifat opsional, dan aplikasi ini tidak pernah mengirim apa pun. Video asli hanya dibaca. Semua perintah `main.py` di atas tetap sama.
 
 ```bash
 # Buat proyek dari folder atau daftar video (urutan awal sesuai nama file)
@@ -129,6 +129,35 @@ python studio.py render output/proyek/liburan -o output/liburan.mp4
   setujui, dan render ke `hasil.mp4` di folder proyek. Halaman hanya bisa dibuka dari komputer
   yang sama lewat alamat berkode yang tampil di terminal. Jangan bagikan alamat itu. Tutup
   dengan Ctrl+C. Pilihan `--tanpa-browser` hanya menampilkan alamatnya.
+### Bantuan AI, salin manual (opsional)
+
+Paling mudah dikerjakan di halaman `web`, bagian "Bantuan AI, salin manual". Lewat terminal:
+
+```bash
+# Keterangan video untuk AI (opsional), lalu buat permintaan 1
+python studio.py note output/proyek/liburan V01 "tiba di pantai" --ucapan assets/klip1.srt
+python studio.py ask output/proyek/liburan --coret V02-S1
+
+# Simpan jawaban AI ke file teks, masukkan, lalu pilih gaya untuk membuat permintaan 2
+python studio.py answer output/proyek/liburan jawaban1.txt
+python studio.py style output/proyek/liburan --gaya 1 --durasi 30 --arahan "akhiri di pantai"
+
+# Jawaban permintaan 2 mengganti storyboard
+python studio.py answer output/proyek/liburan jawaban2.txt
+```
+
+- Permintaan ditulis ke `permintaan-ai/` di folder proyek. Kamu sendiri yang menyalinnya ke
+  aplikasi chat AI. Permintaan 1 berisi teks dan lembar kontak; permintaan 2 hanya teks.
+- Yang dikirim adalah gambar kecil, catatan, ucapan dari file `.srt` atau `.vtt`, dan data
+  adegan. Video, suara, dan nama file tidak ikut. Periksa dulu wajah, plat nomor, atau lokasi di
+  gambar; adegan yang tidak boleh dikirim bisa dicoret dengan `--coret`.
+- Setiap jawaban diperiksa: label dan waktu harus benar-benar ada. Bila ditolak, storyboard tidak
+  berubah dan tersedia pesan perbaikan untuk dikirim balik ke AI.
+- AI tidak mendengar ucapan. Tanpa catatan atau file ucapan, kalimat bisa terpotong.
+- Kerangka cerita per jenis konten ada di `prompts/jenis/` dan bisa ditambah sendiri.
+
+### Catatan lain
+
 - Hasil analisis disimpan di `cache/`. Untuk video di atas 30 menit hanya keyframe yang
   diperiksa: jauh lebih cepat, tetapi video dibagi rata sekitar 8 detik tanpa mendeteksi
   pergantian adegan. Analisis membutuhkan FFmpeg 5.1 atau lebih baru.
@@ -145,6 +174,8 @@ director/
   timeline.py       render, pratinjau, cache, pemeriksaan hasil
   analysis.py       analisis adegan dan penyusunan otomatis tanpa AI
   frames.py         pemilihan frame dan lembar kontak
+  story.py          permintaan cerita untuk AI dan pemeriksaan jawabannya
+  ai/               penghubung AI (baru ada mode salin manual)
   web/              halaman review lokal
 editor/
   ffmpeg.py         pemanggilan FFmpeg dan FFprobe lewat subprocess
@@ -157,7 +188,7 @@ editor/
   color.py          color grading
 assets/             bahan mentah (tidak masuk GitHub)
 output/             hasil render (tidak masuk GitHub)
-prompts/            prompt AI
+prompts/            teks permintaan AI dan kerangka cerita
 tests/              pengujian
 ```
 

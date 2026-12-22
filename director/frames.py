@@ -9,7 +9,7 @@ from __future__ import annotations
 import contextlib
 import re
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -39,12 +39,13 @@ class Pick:
 
 
 def pick_frames(
-    results: Mapping[str, Analysis], limit: int = MAX_FRAMES
+    results: Mapping[str, Analysis], limit: int = MAX_FRAMES, skip: Collection[str] = ()
 ) -> tuple[list[Pick], dict[str, str]]:
     """Frame wakil tiap adegan, tanpa gambar yang hampir sama di video yang sama.
 
     Kembalikan juga adegan yang tidak mendapat gambar sendiri beserta label
     adegan yang mirip dengannya. Bila melebihi limit, jatah dibagi per video.
+    Adegan dengan label di skip tidak ikut.
     """
     picks: dict[str, list[Pick]] = {}
     similar: dict[str, str] = {}
@@ -52,6 +53,8 @@ def pick_frames(
         kept: list[tuple[str, Frame]] = []
         for index, scene in enumerate(result.adegan):
             label, is_shown, twin = scene_label(source_id, index), False, None
+            if label in skip:
+                continue
             for frame in scene.wakil:
                 match = next((name for name, old in kept if is_similar(old, frame)), None)
                 if match is None:
@@ -67,7 +70,7 @@ def pick_frames(
     while sum(map(len, picks.values())) > limit:
         longest = max(picks, key=lambda source_id: len(picks[source_id]))
         items = picks[longest]
-        if len(items) == 1:
+        if len(items) <= 1:
             break
         picks[longest] = _spread(items, len(items) - 1)
     return [pick for items in picks.values() for pick in items], similar
@@ -81,18 +84,21 @@ def _spread(items: list[Pick], count: int) -> list[Pick]:
     return [items[round(index * step)] for index in range(count)]
 
 
-def make_sheets(project: pj.Project, results: Mapping[str, Analysis]) -> list[Path]:
+def make_sheets(
+    project: pj.Project, results: Mapping[str, Analysis],
+    skip: Collection[str] = (), folder_name: str = SHEET_FOLDER,
+) -> list[Path]:
     """Buat lembar kontak di folder proyek, menggantikan lembar lama."""
     infos = {
         source_id: pj.inspect_video(project.path_of(project.board.sumber[source_id].lokasi))
         for source_id in results
     }
     groups: dict[str, list[Pick]] = {name: [] for name in _LAYOUTS}
-    for pick in pick_frames(results)[0]:
+    for pick in pick_frames(results, skip=skip)[0]:
         info = infos[pick.sumber]
         groups["tegak" if info.height > info.width else "mendatar"].append(pick)
 
-    folder = project.folder / SHEET_FOLDER
+    folder = project.folder / folder_name
     try:
         with tempfile.TemporaryDirectory() as temporary:
             workspace, ready = Path(temporary), []

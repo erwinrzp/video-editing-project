@@ -19,9 +19,11 @@
   <button id="render" type="button">Render hasil akhir</button>
 </header>
 
+<div id="kabar">
 <div id="pesan" role="alert" hidden><span></span><button type="button">Tutup</button></div>
 <div id="pekerjaan" role="status" hidden>
   <span></span><progress max="1"></progress><button type="button">Hentikan</button>
+</div>
 </div>
 
 <main>
@@ -87,6 +89,56 @@
     </div>
     <p class="hint">Susun otomatis mengganti seluruh storyboard tanpa AI. Bisa diurungkan.</p>
     <ul id="sumber"></ul>
+  </section>
+
+  <section id="cerita" aria-labelledby="judul-cerita">
+    <h2 id="judul-cerita">Bantuan AI, salin manual (opsional)</h2>
+    <p class="hint">Aplikasi ini tidak mengirim apa pun. Kamu menyalin permintaan ke aplikasi chat AI
+      milikmu, lalu menempelkan jawabannya di sini. Yang kamu kirim hanya teks dan gambar di bawah,
+      bukan videonya.</p>
+    <p id="cerita-kesalahan" class="bad"></p>
+    <div id="cerita-isi">
+      <h3>1. Kenali isi video</h3>
+      <p id="cerita-petunjuk" class="hint"></p>
+      <div id="pilih-adegan"></div>
+      <div class="row"><button id="minta-1" type="button">Buat permintaan 1</button></div>
+      <div id="kiriman-1" hidden>
+        <p>Lampirkan gambar ini di aplikasi chat AI:</p>
+        <div id="lembar"></div>
+        <p class="hint">Folder gambar: <span id="folder-permintaan"></span></p>
+        <label>Teks permintaan 1 <textarea id="teks-1" rows="6" readonly></textarea></label>
+        <div class="row"><button type="button" data-copy="teks-1">Salin teks permintaan 1</button></div>
+      </div>
+      <div id="langkah-2" hidden>
+        <h3>2. Pilih jenis dan gaya</h3>
+        <p id="saran-jenis"></p>
+        <ul id="kurang" class="plain"></ul>
+        <fieldset id="gaya"><legend>Gaya</legend></fieldset>
+        <div class="grid">
+          <label>Jenis konten <select id="jenis"></select></label>
+          <label>Target durasi (dtk) <input id="durasi-cerita" type="number" min="1" step="1"></label>
+        </div>
+        <label>Arahan sendiri <input id="arahan" type="text" maxlength="500"
+          placeholder="misalnya: buka dengan mobil, akhiri dengan ajakan"></label>
+        <label class="check"><input id="boleh-ulang" type="checkbox"> Adegan boleh dipakai berulang</label>
+        <div class="row"><button id="minta-2" type="button">Setujui dan buat permintaan 2</button></div>
+        <div id="kiriman-2" hidden>
+          <label>Teks permintaan 2, tanpa gambar <textarea id="teks-2" rows="6" readonly></textarea></label>
+          <div class="row"><button type="button" data-copy="teks-2">Salin teks permintaan 2</button></div>
+        </div>
+      </div>
+      <div id="tempel" hidden>
+        <h3>Jawaban AI</h3>
+        <label id="label-jawaban" for="jawaban"></label>
+        <textarea id="jawaban" rows="6" spellcheck="false"></textarea>
+        <div class="row"><button id="kirim-jawaban" type="button" class="primary">Periksa jawaban</button></div>
+        <p id="hasil-jawaban" role="status"></p>
+        <div id="perbaikan" hidden>
+          <label>Pesan perbaikan untuk AI <textarea id="teks-perbaikan" rows="6" readonly></textarea></label>
+          <div class="row"><button type="button" data-copy="teks-perbaikan">Salin pesan perbaikan</button></div>
+        </div>
+      </div>
+    </div>
   </section>
 </main>
 </body>

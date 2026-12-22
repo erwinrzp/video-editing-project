@@ -29,7 +29,9 @@ from director import frames as fr  # noqa: E402
 from director import project as pj  # noqa: E402
 from director import storyboard as sb  # noqa: E402
 from director import timeline as tl  # noqa: E402
+from director import story as st  # noqa: E402
 from director import web  # noqa: E402
+from director.ai import base, manual  # noqa: E402
 from editor import ffmpeg  # noqa: E402
 from editor.errors import EditorError, FFmpegError, ValidationError  # noqa: E402
 
@@ -879,7 +881,7 @@ class CommandLineTests(RenderTestCase):
                if key in ("PATH", "HOME", "TMPDIR", "SYSTEMROOT", "TEMP", "TMP")}
         for args in (
             ("new", self.folder, self.a, self.b), ("analyze", self.folder),
-            ("sheet", self.folder), ("move", self.folder, "shot-02", 1),
+            ("sheet", self.folder), ("ask", self.folder), ("move", self.folder, "shot-02", 1),
             ("trim", self.folder, "shot-01", "--selesai", "0.8"), ("preview", self.folder),
             ("approve", self.folder), ("render", self.folder, "-o", self.out),
             ("show", self.folder),
@@ -895,7 +897,8 @@ class CommandLineTests(RenderTestCase):
                    "datetime", "director", "editor", "fractions", "hashlib", "json", "main",
                    "math", "os", "pathlib", "re", "shutil", "signal", "statistics", "sys",
                    "tempfile", "typing", "uuid", "webbrowser"}
-        for file in (ROOT / "studio.py", *(ROOT / "director").glob("*.py")):
+        for file in (ROOT / "studio.py", *(ROOT / "director").glob("*.py"),
+                     *(ROOT / "director/ai").glob("*.py")):
             names = re.findall(r"^\s*(?:from|import) (\w+)", file.read_text("utf-8"), re.M)
             self.assertLessEqual(set(names), allowed, file.name)
 
@@ -1321,6 +1324,290 @@ class FrameTests(RenderTestCase):
         self.assertEqual(sheet.read_bytes(), before)
 
 
+SRT = """1
+00:00:00,500 --> 00:00:01,250
+Halo <i>semua</i>
+
+2
+00:00:01,300 --> 00:00:01,900
+ini baris
+kedua
+"""
+
+
+def reply_analysis(request, *labels, **changes):
+    """Jawaban AI yang sah untuk permintaan 1."""
+    return {
+        "permintaan": request.kode, "jenis": "vlog", "alasan_jenis": "cocok", "keyakinan": "sedang",
+        "adegan": [{"label": label, "isi": f"isi {label}", "subjek": "x", "shot": "dekat"}
+                   for label in labels],
+        "gaya": [{"nama": "Cepat", "tempo": 1, "warna": "hangat", "durasi": 3, "musik": "ceria"},
+                 {"nama": "Tenang", "tempo": 2, "warna": "netral", "durasi": 4, "musik": ""}],
+        "kurang": ["gambar pembuka"], **changes,
+    }
+
+
+def clip(label, start, end, reason="bagus"):
+    return {"label": label, "mulai": start, "selesai": end, "alasan": reason}
+
+
+class StoryTests(RenderTestCase):
+    def setUp(self):
+        super().setUp()
+        self.b = make_video(self.dir / "kedua.mp4", tone=880)
+        self.project = self.new(self.a, self.b)
+        self.results = {
+            "V01": make_analysis((0, 1, 80), (1, 2, 70)), "V02": make_analysis((0, 2, 90)),
+        }
+        self.labels = ["V01-S1", "V01-S2", "V02-S1"]
+
+    def ask(self, story=None, skip=None):
+        return st.ask_analysis(self.project, story or st.Story(), self.results, skip)
+
+    def take(self, story, answer):
+        text = answer if isinstance(answer, str) else json.dumps(answer)
+        return st.take_answer(self.project, story, self.results, text)
+
+    def ready(self, **choice):
+        """Sampai permintaan 2 dibuat."""
+        story, request = self.ask()
+        story, _, _ = self.take(story, reply_analysis(request, *self.labels))
+        return st.ask_storyboard(self.project, story, self.results,
+                                 st.pick_style(story.temuan, **choice))
+
+    # Permintaan
+
+    def test_first_request(self):
+        story = st.set_note(self.project.board, st.Story(), "V01", "di pantai {{KODE}}", SRT)
+        story, request = self.ask(story)
+        self.assertRegex(request.teks, r"V01-S1 \| 0\.00-1\.00 \| nilai 80 \| bersuara \| mendatar")
+        self.assertIn("V01 catatan pengguna: di pantai {{KODE}}", request.teks)
+        self.assertIn("ucapan: [0.5-1.2] Halo semua", request.teks)
+        self.assertIn(f'"permintaan": "{request.kode}"', request.teks)
+        self.assertEqual(re.findall(r"\{\{\w+\}\}", request.teks), ["{{KODE}}"])  # dari catatan
+        for secret in (self.a.name, self.b.name, str(self.dir), self.project.board.nama):
+            self.assertNotIn(secret, request.teks)
+        self.assertEqual([file.name for file in request.gambar], ["mendatar-01.jpg"])
+        self.assertEqual(request.gambar[0].parent, self.folder / manual.REQUEST_FOLDER)
+
+    def test_crossed_out_scenes_are_not_sent(self):
+        with mock.patch.object(fr, "_make_sheet", wraps=fr._make_sheet) as sheet:
+            story, request = self.ask(skip=["V02-S1", "V01-S2"])
+        self.assertEqual([pick.label for call in sheet.call_args_list for pick in call.args[2]],
+                         ["V01-S1"])
+        self.assertNotIn("V02", request.teks.partition("Daftar adegan")[2])
+        self.assertEqual(self.ask(story)[0].dicoret, ("V01-S2", "V02-S1"))  # diingat
+        self.assertEqual(self.ask(story, [])[0].dicoret, ())
+        with self.assertRaises(base.AnswerError):
+            self.take(story, reply_analysis(request, "V01-S1", "V02-S1"))
+        for skip in (["V09-S1"], self.labels):
+            with self.subTest(skip), self.assertRaises(ValidationError):
+                self.ask(skip=skip)
+
+    def test_crossed_out_twin_is_not_named(self):
+        first, second = self.results["V01"].adegan
+        self.results["V01"] = replace(self.results["V01"],
+                                      adegan=(first, replace(second, wakil=first.wakil)))
+        self.assertIn("gambar: mirip V01-S1", self.ask()[1].teks)
+        row = re.search(r"V01-S2 .*", self.ask(skip=["V01-S1"])[1].teks)[0]
+        self.assertIn("gambar: ada", row)
+
+    def test_same_request_keeps_the_answer(self):
+        story, request = self.ask()
+        story, _, _ = self.take(story, reply_analysis(request, *self.labels))
+        self.assertEqual(self.ask(story)[0], story)
+        changed = st.set_note(self.project.board, story, "V01", "baru")
+        self.assertIsNotNone(changed.temuan)
+        self.assertIsNone(self.ask(changed)[0].temuan)
+
+    def test_offers_leave_out_defects_and_damage(self):
+        results = {"V01": make_analysis((0, 5, 80), (5, 9, 0), defects=((0, 1.234), (5, 8.8))),
+                   "V02": make_analysis((0, 5, 80), damaged=True)}
+        offers = st.list_offers(results)
+        self.assertEqual([(o.label, o.mulai, o.selesai) for o in offers], [("V01-S1", 1.24, 5)])
+
+    def test_second_request_has_text_only(self):
+        story, request = self.ready(length=2.5, kind="umum", direction="buka dengan\nmobil")
+        self.assertEqual(request.gambar, ())
+        for text in ("isi: isi V01-S2", "Arahan pengguna: buka dengan mobil", "# Umum",
+                     "mendekati 2.5 detik", "hanya boleh dipakai satu kali"):
+            self.assertIn(text, request.teks)
+        self.assertNotRegex(request.teks, r"\{\{\w+\}\}")
+        self.assertIn("lebih dari sekali", self.ready(can_repeat=True)[1].teks)
+
+    def test_bad_choices(self):
+        story, request = self.ask()
+        story, _, _ = self.take(story, reply_analysis(request, *self.labels))
+        for choice in ({"number": 3}, {"number": True}, {"number": None}, {"length": 0},
+                       {"length": "3"}, {"direction": 5}, {"direction": "x" * 501},
+                       {"kind": "lain"}, {"kind": []}, {"can_repeat": "ya"}):
+            with self.subTest(choice), self.assertRaises(ValidationError):
+                st.ask_storyboard(self.project, story, self.results,
+                                  st.pick_style(story.temuan, **choice))
+
+    def test_every_kind_is_complete(self):
+        kinds = st.load_kinds()
+        self.assertEqual(set(kinds), {"vlog", "sinematik", "lifestyle", "dokumentasi", "jualan",
+                                      "umum"})
+        for name, body in kinds.items():
+            self.assertRegex(body, r"^# .+\n\nTempo awal: .+\n\n1\. ", name)
+
+    # Jawaban
+
+    def test_answer_is_found_inside_chat_text(self):
+        story, request = self.ask()
+        answer = json.dumps(reply_analysis(request, *self.labels), indent=2)
+        for text in (answer, f"Baik! {{ini}} jawabannya:\n```json\n{answer}\n```\nSemoga {{pas}}."):
+            found, board, notes = self.take(story, text)
+            self.assertEqual((found.temuan.jenis, board, notes), ("vlog", None, []))
+        for text in ("", "tidak ada", answer[:-5], "[1]", "{" * 5000, '{"a":' * 5000, '{"x": 1}'):
+            with self.subTest(text[:20]), self.assertRaises(base.AnswerError):
+                self.take(story, text)
+
+    def test_bad_first_answers(self):
+        story, request = self.ask()
+        styles = reply_analysis(request)["gaya"]
+        for changes, message in (
+            ({"adegan": "x"}, "daftar objek"), ({"adegan": [1]}, "daftar objek"),
+            ({"adegan": [{"label": "V07-S1"}]}, '"V07-S1" tidak ada'),
+            ({"adegan": [{"label": ["V01-S1"]}]}, "tidak ada di daftar"),
+            ({"adegan": [{"label": "V01-S1"}] * 2}, "dua kali"),
+            ({"jenis": "horor"}, '"jenis" harus'), ({"jenis": []}, '"jenis" harus'),
+            ({"keyakinan": 0.9}, '"keyakinan" harus'), ({"gaya": []}, '"gaya" harus'),
+            ({"gaya": [{**styles[0], "warna": "ungu"}]}, '"warna" pada gaya 1'),
+            ({"gaya": [{**styles[0], "tempo": float("nan")}]}, '"tempo" dan "durasi"'),
+            ({"gaya": [{**styles[0], "durasi": 10**400}]}, '"tempo" dan "durasi"'),
+            ({"gaya": [{**styles[0], "durasi": True}]}, '"tempo" dan "durasi"'),
+        ):
+            with self.subTest(changes), self.assertRaises(base.AnswerError) as caught:
+                self.take(story, reply_analysis(request, *self.labels, **changes))
+            self.assertIn(message, str(caught.exception))
+            self.assertIn(message, caught.exception.perbaikan)
+
+    def test_missing_scenes_and_odd_text(self):
+        story, request = self.ask()
+        answer = reply_analysis(request, "V01-S1", alasan_jenis="a\x1b[31m\nb" + "x" * 999)
+        found, _, notes = self.take(story, answer)
+        self.assertEqual(notes, ["Tidak dijelaskan AI: V01-S2, V02-S1"])
+        self.assertTrue(found.temuan.alasan_jenis.startswith("a [31m b"))
+        self.assertEqual(len(found.temuan.alasan_jenis), 400)
+
+    def test_storyboard_answer(self):
+        story, request = self.ready()
+        story, board, notes = self.take(story, {
+            "permintaan": request.kode, "ringkasan": "awal ke akhir", "kurang": ["penutup"],
+            "klip": [clip("V02-S1", 0.0, 1.5), clip("V01-S1", -0.03, 1.02, "")],
+        })
+        self.assertEqual([(s.sumber, s.mulai, s.selesai, s.catatan) for s in board.shots],
+                         [("V02", 0, 1.5, "V02-S1: bagus"), ("V01", 0, 1, "V01-S1")])
+        self.assertEqual((board.pengaturan.warna.preset, board.persetujuan), ("hangat", None))
+        self.assertEqual(notes, ["Alur: awal ke akhir", "Durasinya 2.5 dari target 3 dtk.",
+                                 "Kurang: penutup"])
+
+    def test_bad_storyboard_answers(self):
+        story, request = self.ready()
+        for clips, message in (
+            ([], "tidak boleh kosong"), (None, "daftar objek"),
+            ([clip("V03-S1", 0, 1)], '"V03-S1" tidak ada'),
+            ([clip("V01-S2", 0, 1)], "1.00 sampai 2.00"), ([clip("V02-S1", 0, 5)], "0.00 sampai 2.00"),
+            ([clip("V02-S1", 0, 0.3)], "minimal 0.5"), ([clip("V02-S1", 1.5, 0.5)], "minimal 0.5"),
+            ([clip("V02-S1", "0", 1)], "waktu harus"),
+            ([clip("V02-S1", 0, 1), clip("V02-S1", 1, 2)], "sudah dipakai"),
+        ):
+            with self.subTest(clips), self.assertRaises(base.AnswerError) as caught:
+                self.take(story, {"permintaan": request.kode, "klip": clips})
+            self.assertIn(message, str(caught.exception))
+        story, request = self.ready(can_repeat=True)
+        clips = [clip("V02-S1", 0, 1), clip("V02-S1", 1, 2)]
+        board = self.take(story, {"permintaan": request.kode, "klip": clips})[1]
+        self.assertEqual(len(board.shots), 2)
+
+    def test_long_answer_is_shortened_and_cuts_move_to_pauses(self):
+        self.results["V02"] = make_analysis((0, 2, 90), pauses=((0.4, 0.7), (1.2, 1.6)))
+        story, request = self.ready(length=2)
+        _, board, notes = self.take(story, {"permintaan": request.kode, "klip": [
+            clip("V01-S1", 0, 1), clip("V01-S2", 1, 2), clip("V02-S1", 0, 2)]})
+        self.assertEqual([s.durasi for s in board.shots], [0.5, 0.5, 1.3])
+        self.assertIn("dipendekkan mendekati 2", notes[0])
+        story, request = self.ready(length=1)
+        shot, = self.take(story, {"permintaan": request.kode,
+                                  "klip": [clip("V02-S1", 0.3, 1.1)]})[1].shots
+        self.assertEqual((shot.mulai, shot.selesai), (0.5, 1.3))
+
+    def test_answers_for_other_requests_are_refused(self):
+        with self.assertRaisesRegex(ValidationError, "permintaan 1 dulu"):
+            self.take(st.Story(), {"permintaan": ""})
+        story, request = self.ask()
+        for code in ("", None, "lama", []):
+            with self.subTest(code), self.assertRaisesRegex(ValidationError, "bukan untuk"):
+                self.take(story, reply_analysis(request, *self.labels, permintaan=code))
+        self.results["V02"] = make_analysis((0, 1, 90))
+        with self.assertRaisesRegex(ValidationError, "berubah"):
+            self.take(story, reply_analysis(request, *self.labels))
+
+    # Catatan dan penyimpanan
+
+    def test_notes(self):
+        board = self.project.board
+        story = st.set_note(board, st.Story(), "V01", " a\n b ", SRT.replace("\n", "\r\n"))
+        self.assertEqual(story.catatan["V01"], st.Note("a b", (
+            (0.5, 1.25, "Halo semua"), (1.3, 1.9, "ini baris kedua"))))
+        self.assertEqual(st.set_note(board, story, "V01", "", "").catatan["V01"], st.Note())
+        self.assertEqual(st.parse_speech("WEBVTT\n\n00:01.000 --> 00:02.500 align:start\nhai"),
+                         ((1.0, 2.5, "hai"),))
+        for source, text, speech in (("V09", "a", None), ("V01", "x" * 501, None),
+                                     ("V01", None, "bukan subtitle"),
+                                     ("V01", None, "00:01:00,000 --> 00:01:02,000\njauh")):
+            with self.subTest(source, speech=speech), self.assertRaises(ValidationError):
+                st.set_note(board, story, source, text, speech)
+
+    def test_save_and_load(self):
+        self.assertEqual(st.load_story(self.folder), st.Story())
+        story, _ = self.ready(direction="arah", can_repeat=True)
+        story = st.set_note(self.project.board, story, "V01", "catatan", SRT)
+        st.save_story(self.folder, story)
+        self.assertEqual(st.load_story(self.folder), story)
+        file = self.folder / st.STORY_FILE
+        good = json.loads(file.read_bytes())
+        for change in ({"versi": 2}, {"temuan": {}}, {"pilihan": {"jenis": 1}}, {"catatan": []},
+                       {"dicoret": None}, None):
+            with self.subTest(change):
+                file.write_text("{" if change is None else json.dumps({**good, **change}))
+                with self.assertRaises(ValidationError):
+                    st.load_story(self.folder)
+
+    def test_command_line_flow(self):
+        def run(*args, code=0):
+            with contextlib.redirect_stdout(io.StringIO()) as out, \
+                    contextlib.redirect_stderr(io.StringIO()) as errors:
+                self.assertEqual(studio.main([str(arg) for arg in args]), code, errors.getvalue())
+            return out.getvalue() + errors.getvalue()
+
+        srt, reply = self.dir / "a.srt", self.dir / "jawaban.txt"
+        srt.write_text(SRT, "utf-8")
+        run("style", self.folder, code=1)
+        self.assertIn("2 baris ucapan", run("note", self.folder, "V01", "pantai", "--ucapan", srt))
+        self.assertIn("Tidak ada yang dikirim", run("ask", self.folder, "--coret"))
+        text = manual.read_request(self.folder, 1)
+        code = re.search(r'"permintaan": "(\w+)"', text)[1]
+        request = base.Request(1, code, text)
+        reply.write_text(json.dumps(reply_analysis(request, "V01-S1", "V02-S1")), "utf-8")
+        self.assertIn("Gaya 2: Tenang", run("answer", self.folder, reply))
+        run("style", self.folder, "--gaya", 2, "--durasi", 2)
+        code = re.search(r'"permintaan": "(\w+)"', manual.read_request(self.folder, 2))[1]
+        before = pj.open_project(self.folder).board
+        reply.write_text(json.dumps({"permintaan": code, "klip": [clip("V08-S1", 0, 1)]}), "utf-8")
+        self.assertIn("Kirim pesan ini ke AI", run("answer", self.folder, reply, code=1))
+        self.assertEqual(pj.open_project(self.folder).board, before)
+        answer = json.dumps({"permintaan": code, "klip": [clip("V02-S1", 0, 1), clip("V01-S1", 0, 1)]})
+        with mock.patch("sys.stdin", io.StringIO(answer)):
+            run("answer", self.folder, "-")
+        self.assertEqual([s.sumber for s in pj.open_project(self.folder).board.shots], ["V02", "V01"])
+        run("approve", self.folder)
+        run("render", self.folder, "-o", self.out)
+        tl.verify_video(self.out, 50, Fraction(25))
+
+
 class WebTests(RenderTestCase):
     def setUp(self):
         super().setUp()
@@ -1562,6 +1849,50 @@ class WebTests(RenderTestCase):
         self.assertEqual(pj.open_project(self.folder).board, before)
         self.post("/api/mulai", 400, jenis="auto", durasi="--help")
         self.post("/api/mulai", 400, jenis="clean")
+
+    def test_story_flow(self):
+        def tell(action, expected=200, **data):
+            return self.post("/api/cerita", expected, aksi=action, data=data)
+
+        def code(state, step):
+            return re.search(r'"permintaan": "(\w+)"', state["cerita"]["permintaan"][step - 1])[1]
+
+        for action, data in (("lain", {}), ("jawaban", {}), ("jawaban", {"teks": "x"}),
+                             ("gaya", {"gaya": 1}), ("catatan", {}), ("catatan", {"sumber": "V09"}),
+                             ("catatan", {"sumber": "V01", "teks": 5})):
+            with self.subTest(action, data=data):
+                tell(action, 400, **data)
+        for labels in (None, "V01-S1", ["--help"], [1]):
+            self.post("/api/mulai", 400, jenis="ask", coret=labels)
+        state = tell("catatan", sumber="V01", teks="pantai", ucapan=SRT)
+        self.assertEqual(state["cerita"]["catatan"], {"V01": {"teks": "pantai", "ucapan": 2}})
+
+        state = self.finish("ask", coret=[])
+        self.assertEqual(state["pekerjaan"]["status"], "selesai", state["pekerjaan"])
+        self.assertEqual(len(state["cerita"]["lembar"]), 2)  # satu tegak, satu mendatar
+        sheet = state["cerita"]["lembar"][0][0]
+        self.assertEqual(self.ask("GET", f"/lembar/{sheet}")[1][:2], b"\xff\xd8")
+        for path in ("/lembar/1-analisis.txt", "/lembar/tegak-99.jpg", "/lembar/../proyek.json"):
+            self.assertEqual(self.ask("GET", path)[0].status, 404)
+
+        answer = reply_analysis(base.Request(1, code(state, 1), ""), "V01-S1", "V02-S1")
+        bad = tell("jawaban", 400, teks=json.dumps({**answer, "jenis": "horor"}))
+        self.assertIn("Perbaiki", bad["perbaikan"])
+        state = tell("jawaban", teks=json.dumps(answer))
+        self.assertEqual(state["cerita"]["temuan"]["gaya"][0]["nama"], "Cepat")
+        state = tell("gaya", gaya=1, jenis="umum", durasi=2, arahan="", boleh_ulang=False)
+        before = pj.open_project(self.folder).board
+        answer = {"permintaan": code(state, 2), "ringkasan": "alur", "klip": [clip("V02-S1", 0, 1)]}
+        state = tell("jawaban", teks=json.dumps(answer))
+        self.assertEqual([shot["sumber"] for shot in state["shots"]], ["V02"])
+        self.assertEqual(state["catatan"][0], "Alur: alur")
+        self.edit("urungkan")
+        self.assertEqual(pj.open_project(self.folder).board, before)
+
+        (self.folder / st.STORY_FILE).write_text("{")
+        state = self.state()  # halaman lain tetap berjalan
+        self.assertIn("rusak", state["cerita"]["kesalahan"])
+        self.assertEqual(len(state["shots"]), 2)
 
     def test_stop_job(self):
         big = make_video(self.dir / "besar.mp4", "1920x1080", 8, 30)

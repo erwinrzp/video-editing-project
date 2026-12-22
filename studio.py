@@ -10,9 +10,10 @@ from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 
-from director import __version__, analysis, frames, timeline
+from director import __version__, analysis, frames, story, timeline
 from director import project as pj
 from director import storyboard as sb
+from director.ai import base, manual
 from editor import ffmpeg
 from editor.color import PRESETS
 from editor.errors import EditorError, ValidationError
@@ -173,6 +174,86 @@ def run_sheet(args: argparse.Namespace) -> None:
     project = pj.open_project(args.proyek)
     for sheet in frames.make_sheets(project, analyze(project)):
         print(f"Selesai: {sheet}")
+
+
+def run_note(args: argparse.Namespace) -> None:
+    project = pj.open_project(args.proyek)
+    if args.teks is None and args.ucapan is None:
+        raise ValidationError("Isi teks catatan, --ucapan, atau keduanya.")
+    speech = args.ucapan
+    if speech is not None:
+        speech = "" if speech == NONE else story.read_speech_file(speech)
+    state = story.set_note(
+        project.board, story.load_story(project.folder), args.sumber, args.teks, speech
+    )
+    story.save_story(project.folder, state)
+    note = state.catatan[args.sumber]
+    print(f"{args.sumber}: catatan \"{note.teks}\", {len(note.ucapan)} baris ucapan")
+
+
+def run_ask(args: argparse.Namespace) -> None:
+    project = pj.open_project(args.proyek)
+    before = story.load_story(project.folder)
+    state, request = story.ask_analysis(project, before, analyze(project), args.coret)
+    _finish_request(project, state, request)
+
+
+def run_style(args: argparse.Namespace) -> None:
+    project = pj.open_project(args.proyek)
+    state = story.load_story(project.folder)
+    if state.temuan is None:
+        raise ValidationError("Masukkan jawaban permintaan 1 dulu dengan perintah answer.")
+    length = None if args.durasi is None else parse_time(args.durasi)
+    choice = story.pick_style(
+        state.temuan, args.gaya, args.jenis, length, args.arahan, args.boleh_ulang
+    )
+    results = analysis.load_results(project)
+    _finish_request(project, *story.ask_storyboard(project, state, results, choice))
+
+
+def _finish_request(project: pj.Project, state: story.Story, request: base.Request) -> None:
+    file = manual.write_request(project.folder, request)
+    story.save_story(project.folder, state)
+    print(f"\nPermintaan {request.langkah} siap. Tidak ada yang dikirim oleh aplikasi ini.")
+    print(f"  Teks  : {file}")
+    for sheet in request.gambar:
+        print(f"  Gambar: {sheet}")
+    print("Periksa isinya, lalu kirim sendiri ke aplikasi chat AI. Simpan jawabannya ke file "
+          "teks dan jalankan perintah answer.")
+
+
+def run_answer(args: argparse.Namespace) -> None:
+    project = pj.open_project(args.proyek)
+    if args.file == "-":
+        report("Tempel jawaban AI, lalu tekan Ctrl+D (Windows: Ctrl+Z lalu Enter).")
+    state = story.load_story(project.folder)
+    try:
+        state, board, notes = story.take_answer(
+            project, state, analysis.load_results(project), manual.read_answer_file(args.file)
+        )
+    except base.AnswerError as error:
+        print(f"Kirim pesan ini ke AI:\n\n{error.perbaikan}\n")
+        raise
+    if board is None:
+        story.save_story(project.folder, state)
+        _show_findings(state.temuan)
+    else:
+        show(pj.save_project(project, board))
+        print(f"\nSusunan sebelumnya disimpan di {pj.BACKUP_FILE}.")
+    for note in notes:
+        print(f"Catatan: {note}", file=sys.stderr)
+
+
+def _show_findings(found: story.Findings) -> None:
+    for label, scene in found.adegan.items():
+        print(f"  {label:8s} {scene['isi']}")
+    print(f"\nJenis: {found.jenis} (keyakinan {found.keyakinan}). {found.alasan_jenis}")
+    for number, style in enumerate(found.gaya, start=1):
+        print(f"Gaya {number}: {style.nama}, {style.tempo:g} dtk per klip, warna {style.warna}, "
+              f"total {style.durasi:g} dtk, musik {style.musik or 'bebas'}")
+    for item in found.kurang:
+        print(f"Kurang: {item}")
+    print("\nPilih dengan perintah style, misalnya: style <proyek> --gaya 1 --durasi 30")
 
 
 def run_relink(args: argparse.Namespace) -> None:
@@ -346,6 +427,25 @@ def build_parser() -> argparse.ArgumentParser:
     add("check", "periksa proyek tanpa merender", run_check)
     add("preview", "buat video pratinjau 540p", run_preview)
     add("approve", "setujui storyboard saat ini", run_approve)
+
+    note = add("note", "beri keterangan video untuk AI", run_note)
+    note.add_argument("sumber", help="ID video seperti V01")
+    note.add_argument("teks", nargs="?", help="keterangan singkat; teks kosong menghapusnya")
+    note.add_argument("--ucapan", help=f"file .srt atau .vtt berisi ucapan, atau '{NONE}'")
+
+    ask = add("ask", "buat permintaan 1 untuk disalin ke aplikasi chat AI", run_ask)
+    ask.add_argument("--coret", nargs="*", metavar="ADEGAN",
+                     help="adegan yang tidak boleh dikirim, misalnya V01-S2; kosong: hapus coretan")
+
+    answer = add("answer", "masukkan jawaban AI", run_answer)
+    answer.add_argument("file", help="file teks berisi jawaban, atau - untuk menempel")
+
+    style = add("style", "pilih jenis dan gaya, lalu buat permintaan 2", run_style)
+    style.add_argument("--gaya", type=int, default=1, help="nomor gaya (default: 1)")
+    style.add_argument("--jenis", help="default: saran AI")
+    style.add_argument("--durasi", help="target detik (default: sesuai gaya)")
+    style.add_argument("--arahan", default="", help="arahan sendiri untuk AI")
+    style.add_argument("--boleh-ulang", action="store_true", help="adegan boleh dipakai berulang")
 
     page = add("web", "buka halaman review di browser komputer ini", run_web)
     page.add_argument("--port", type=int, default=0, help="default: port kosong mana saja")

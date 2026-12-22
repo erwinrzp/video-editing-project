@@ -124,6 +124,16 @@ def analyze_project(
     return results, warnings
 
 
+def load_results(project: pj.Project) -> dict[str, Analysis]:
+    """Hasil analisis yang sudah ada di cache, tanpa menganalisis apa pun."""
+    status = pj.source_status(project)
+    found = {
+        source_id: _load(project.cache, _cache_key(source))
+        for source_id, source in project.board.sumber.items() if status[source_id] == pj.OK
+    }
+    return {source_id: result for source_id, result in found.items() if result is not None}
+
+
 def analyze_video(path: Path, quick_above: float = QUICK_ABOVE) -> Analysis:
     """Ukur satu video. Video hanya dibaca."""
     path = path.resolve()  # FFmpeg dijalankan dari folder sementara
@@ -414,7 +424,7 @@ def arrange(
             notes.append(f"{source_id} tidak dipakai karena ada bagian gambar yang rusak.")
             continue
         for index, scene in enumerate(result.adegan):
-            if scene.nilai >= MIN_QUALITY and _usable(scene, result)[1] >= MIN_CLIP:
+            if scene.nilai >= MIN_QUALITY and usable_span(scene, result)[1] >= MIN_CLIP:
                 scenes.append((source_id, index, scene))
             else:
                 notes.append(
@@ -426,7 +436,7 @@ def arrange(
     clips: list[tuple[str, float, float, str]] = []
     if target is None:
         for source_id, index, scene in scenes:
-            start, length = _usable(scene, results[source_id])
+            start, length = usable_span(scene, results[source_id])
             label, end = scene_label(source_id, index), start + length
             # Adegan panjang yang tadi dibagi untuk dinilai disatukan lagi.
             if scene.lanjutan and clips and clips[-1][0] == source_id and (
@@ -439,7 +449,7 @@ def arrange(
     else:
         count = max(round(target / per_clip), 1)
         chosen = _choose(scenes, count)
-        lengths = _share(target, [_usable(s, results[i])[1] for i, _, s in chosen])
+        lengths = _share(target, [usable_span(s, results[i])[1] for i, _, s in chosen])
         for (source_id, index, scene), length in zip(chosen, lengths):
             start, end = _best_window(scene, results[source_id], length)
             clips.append((source_id, start, end, scene_label(source_id, index)))
@@ -455,7 +465,7 @@ def arrange(
     return result_board, notes
 
 
-def _usable(scene: Scene, result: Analysis) -> Span:
+def usable_span(scene: Scene, result: Analysis) -> Span:
     """(mulai, panjang) bagian terpanjang di dalam adegan yang tidak hitam atau beku."""
     best, position = (scene.mulai, 0.0), scene.mulai
     for start, end in [*result.cacat, (scene.selesai, scene.selesai)]:
@@ -493,7 +503,7 @@ def _share(target: float, limits: Sequence[float]) -> list[float]:
 
 def _best_window(scene: Scene, result: Analysis, length: float) -> Span:
     """Potongan dengan nilai rata-rata tertinggi, lalu digeser ke jeda hening."""
-    low, available = _usable(scene, result)
+    low, available = usable_span(scene, result)
     high = low + available
     length = min(length, available)
     frames = [frame for frame in result.frame if low <= frame.waktu < high]
@@ -507,12 +517,15 @@ def _best_window(scene: Scene, result: Analysis, length: float) -> Span:
     starts += [frame.waktu for frame in frames if frame.waktu + length <= high]
     start = max(starts, key=score)
     end = start + length
-    if scene.bersuara:
-        new_start = start if start == low else max(_snap(start, result.jeda, _SNAP), low)
-        new_end = end if end == high else min(_snap(end, result.jeda, _SNAP), high)
-        if new_end - new_start >= MIN_CLIP:
-            start, end = new_start, new_end
-    return start, end
+    return snap_cuts(start, end, (low, high), result) if scene.bersuara else (start, end)
+
+
+def snap_cuts(start: float, end: float, limits: Span, result: Analysis) -> Span:
+    """Geser kedua titik potong ke jeda hening terdekat, tetap di dalam limits."""
+    low, high = limits
+    new_start = start if start == low else max(_snap(start, result.jeda, _SNAP), low)
+    new_end = end if end == high else min(_snap(end, result.jeda, _SNAP), high)
+    return (new_start, new_end) if new_end - new_start >= MIN_CLIP else (start, end)
 
 
 # --- Cache --------------------------------------------------------------------
