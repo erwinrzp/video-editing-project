@@ -459,7 +459,8 @@ def show(project: pj.Project) -> None:
               f"({shot.durasi:.3f} dtk)  {', '.join(extra)}".rstrip())
     if not board.shots:
         print("  (kosong)")
-    print(f"\nDurasi total: {sum(board.frame_counts()) / settings.frame_rate:.3f} dtk"
+    # float(): format pecahan seperti ini baru didukung Python 3.12.
+    print(f"\nDurasi total: {float(sum(board.frame_counts()) / settings.frame_rate):.3f} dtk"
           if board.shots else "\nDurasi total: 0 dtk")
 
 

@@ -2,9 +2,17 @@
 
 AI-assisted video editing workspace.
 
-Engine penyuntingan video berbasis Python dan FFmpeg, dijalankan lewat command line.
-Versi 0.1.0 adalah fondasi rendering: potong, gabung, subtitle, audio, dan color grading.
-Fitur AI belum ada di versi ini.
+Editor video berbasis Python dan FFmpeg yang berjalan sepenuhnya di komputer sendiri. Versi 0.2.0
+berisi dua alat:
+
+- `studio.py`, editor proyek: susun banyak klip, analisis adegan, caption beranimasi, halaman
+  review di browser, dan render. Lihat [Editor proyek](#editor-proyek).
+- `main.py`, alat satu file dari v0.1.0: potong, gabung, subtitle, audio, dan color grading. Lihat
+  [Penggunaan](#penggunaan). Isinya tidak berubah, jadi `python main.py --version` tetap menulis
+  0.1.0.
+
+Tidak ada video yang dikirim ke mana pun. Bantuan AI bersifat opsional: kamu sendiri yang menyalin
+permintaannya ke aplikasi chat AI.
 
 ## Instalasi
 
@@ -67,11 +75,12 @@ Lihat semua opsi dengan `python main.py <perintah> --help`.
   lambat, karena dibaca dari awal supaya hasilnya tepat.
 - Kode keluar: `0` berhasil, `1` error, `2` argumen salah, `130` atau `143` dihentikan.
 
-## Editor proyek (v0.2.0, tahap 1 sampai 4)
+## Editor proyek
 
 `studio.py` menyusun banyak klip menjadi satu video lewat storyboard yang bisa disimpan dan
 dibuka kembali. Semuanya berjalan di komputer sendiri, tanpa API key dan tanpa internet.
-Bantuan AI bersifat opsional, dan aplikasi ini tidak pernah mengirim apa pun. Video asli hanya dibaca. Semua perintah `main.py` di atas tetap sama.
+Bantuan AI bersifat opsional, dan aplikasi ini tidak pernah mengirim apa pun. Video asli hanya
+dibaca. Semua perintah `main.py` di atas tetap sama.
 
 ```bash
 # Buat proyek dari folder atau daftar video (urutan awal sesuai nama file)
@@ -126,14 +135,14 @@ python studio.py render output/proyek/liburan -o output/liburan.mp4
 - `sheet` membuat gambar ringkasan berlabel (misalnya `V03-S2`) di `lembar-kontak/`. Gambar ini
   hanya disimpan di komputer sendiri.
 - `web` membuka halaman review: seret klip, ubah titik potong, atur caption, urungkan, buat
-  pratinjau, setujui, dan render ke `hasil.mp4` di folder proyek. Halaman hanya bisa dibuka dari komputer
-  yang sama lewat alamat berkode yang tampil di terminal. Jangan bagikan alamat itu. Tutup
+  pratinjau, setujui, dan render ke `hasil.mp4` di folder proyek. Halaman hanya bisa dibuka dari
+  komputer yang sama lewat alamat berkode yang tampil di terminal. Jangan bagikan alamat itu. Tutup
   dengan Ctrl+C. Pilihan `--tanpa-browser` hanya menampilkan alamatnya.
 
 ### Ucapan per kata (opsional)
 
-Mengubah ucapan menjadi kata beserta waktunya, sebagai bahan caption. Transkripsi berjalan di komputer sendiri dengan
-[whisper.cpp](https://github.com/ggml-org/whisper.cpp), program terpisah seperti FFmpeg.
+Mengubah ucapan menjadi kata beserta waktunya, sebagai bahan caption. Transkripsi berjalan di
+komputer sendiri dengan [whisper.cpp](https://github.com/ggml-org/whisper.cpp), program terpisah seperti FFmpeg.
 Tidak ada paket Python tambahan, dan suara tidak dikirim ke mana pun.
 
 Persiapan, satu kali saja:
@@ -314,4 +323,5 @@ Pengujian membuat video contoh sendiri di folder sementara.
 ## Keamanan
 
 `.gitignore` mengecualikan isi `assets/` dan `output/`, file video, audio, dan gambar,
-serta file rahasia seperti `.env`. Gambar untuk dokumentasi bisa disimpan di `docs/images/`. Simpan API key di `.env` atau environment variable, jangan di dalam kode.
+serta file rahasia seperti `.env`. Gambar untuk dokumentasi bisa disimpan di `docs/images/`.
+Simpan API key di `.env` atau environment variable, jangan di dalam kode.

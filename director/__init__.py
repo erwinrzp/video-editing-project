@@ -3,4 +3,4 @@
 Dibangun di atas paket `editor` (v0.1.0) tanpa mengubahnya. Semua proses lokal.
 """
 
-__version__ = "0.2.0.dev8"
+__version__ = "0.2.0"
