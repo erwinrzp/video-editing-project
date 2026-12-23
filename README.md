@@ -125,8 +125,8 @@ python studio.py render output/proyek/liburan -o output/liburan.mp4
   ada. Susunan sebelumnya ada di `proyek.cadangan.json`, dan hasilnya tetap bisa diubah.
 - `sheet` membuat gambar ringkasan berlabel (misalnya `V03-S2`) di `lembar-kontak/`. Gambar ini
   hanya disimpan di komputer sendiri.
-- `web` membuka halaman review: seret klip, ubah titik potong, urungkan, buat pratinjau,
-  setujui, dan render ke `hasil.mp4` di folder proyek. Halaman hanya bisa dibuka dari komputer
+- `web` membuka halaman review: seret klip, ubah titik potong, atur caption, urungkan, buat
+  pratinjau, setujui, dan render ke `hasil.mp4` di folder proyek. Halaman hanya bisa dibuka dari komputer
   yang sama lewat alamat berkode yang tampil di terminal. Jangan bagikan alamat itu. Tutup
   dengan Ctrl+C. Pilihan `--tanpa-browser` hanya menampilkan alamatnya.
 
@@ -177,6 +177,11 @@ python studio.py word output/proyek/liburan V01 7 --sampai 8 --teks "customerku"
 ### Caption beranimasi (opsional)
 
 Kata muncul saat diucapkan dan tertanam permanen di video. Bahannya kata dari bagian Ucapan.
+
+Paling mudah dikerjakan di halaman `web`, bagian "Caption": transkripsi ucapan, perbaiki atau
+tekankan kata dengan mengekliknya, lalu atur tampilannya. Gambar contoh di sampingnya diambil
+dari klipmu dan sama dengan hasil pratinjau. Semua perubahannya bisa diurungkan, kecuali
+transkripsi. Lewat terminal:
 
 ```bash
 # Nyalakan, lalu lihat pembagian captionnya

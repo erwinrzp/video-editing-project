@@ -21,7 +21,7 @@ import tempfile
 import threading
 from collections import OrderedDict
 from collections.abc import Callable
-from dataclasses import asdict
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from http import HTTPStatus
 from http.cookies import CookieError, SimpleCookie
@@ -34,7 +34,7 @@ from urllib.parse import parse_qs, urlsplit
 from editor.color import PRESETS
 from editor.errors import EditorError, ValidationError
 
-from .. import analysis, story, timeline
+from .. import analysis, captions, speech, story, timeline
 from .. import project as pj
 from .. import storyboard as sb
 from ..ai import manual
@@ -53,6 +53,7 @@ _STATIC = {
 }
 _MAX_BODY = 2 * 1024 * 1024  # jawaban AI dan file ucapan bisa panjang
 _MAX_UNDO = 50
+_CAPTION_FILES = (captions.CAPTION_FILE, speech.SPEECH_FILE)  # ikut diurungkan
 _LABEL = re.compile(r"V\d+-S\d+")
 _SHEET = re.compile(r"/lembar/((?:tegak|mendatar)-\d{2}\.jpg)")
 _MAX_FRAMES = 400  # gambar kecil yang disimpan di memori
@@ -147,13 +148,21 @@ class Job:
 # --- Proyek yang sedang direview ----------------------------------------------
 
 
+@dataclass(frozen=True)
+class _Snapshot:
+    """Keadaan sebelum satu edit, untuk diurungkan."""
+
+    board: sb.Storyboard
+    files: tuple[bytes | None, ...]  # isi _CAPTION_FILES; None: filenya belum ada
+
+
 class Review:
     """Keadaan satu sesi review. Setiap edit dibaca dari dan ditulis ke proyek.json."""
 
     def __init__(self, folder: Path) -> None:
         self.folder = pj.open_project(folder).folder
         self._lock = threading.RLock()
-        self._undo: list[sb.Storyboard] = []
+        self._undo: list[_Snapshot] = []
         self._last_version: str | None = None
         self._job: Job | None = None
         self._preview_of: str | None = None  # isi storyboard pada pratinjau sesi ini
@@ -192,12 +201,51 @@ class Review:
                 "pratinjau": self._media(preview) and {
                     **self._media(preview),
                     "cocok": None if self._preview_of is None
-                    else self._preview_of == _content(board),
+                    else self._preview_of == _content(project),
                 },
                 "hasil": self._media(result),
                 "pekerjaan": self._job and self._job.to_dict(),
                 "cerita": self._story(),
+                "caption": self._caption(project),
             }
+
+    @staticmethod
+    def _caption(project: pj.Project) -> dict[str, Any]:
+        """Caption tiap klip beserta katanya. Masalah di sini tidak menutup halaman lain."""
+        board = project.board
+        try:
+            style = captions.load_style(project.folder)
+            book = speech.load_speech(project.folder)
+        except EditorError as error:
+            return {"kesalahan": str(error)}
+        look = asdict(style)
+        font = look.pop("font")
+        state = {
+            "gaya": look, "font": Path(font).name if font else "Inter Bold",
+            "huruf": list(captions.LETTERS), "klip": [], "kesalahan": None,
+            "belum": [key for key in board.sumber if key not in book.sumber],
+        }
+        try:
+            shots, offset = captions.shot_captions(project, style), 0
+            for shot, frames, found in zip(board.shots, board.frame_counts(), shots):
+                words = book.sumber[shot.sumber].kata if found else ()
+                state["klip"].append({
+                    "id": shot.id, "sumber": shot.sumber, "bisu": shot.bisu,
+                    "awal": float(offset / board.pengaturan.frame_rate),
+                    "caption": [
+                        {"mulai": item.mulai, "selesai": item.selesai,
+                         # Semua katanya sudah tampil, dan hurufnya belum merapat.
+                         "lihat": max(item.selesai - 0.2, (item.kata[-1].mulai + item.selesai) / 2),
+                         "kata": [{"nomor": piece.nomor, **asdict(words[piece.nomor - 1])}
+                                  for piece in item.kata]}
+                        for item in found
+                    ],
+                })
+                offset += frames
+            captions.make_scripts(project)
+        except EditorError as error:
+            state["kesalahan"] = str(error)
+        return state
 
     def _story(self) -> dict[str, Any]:
         """Keadaan mode salin manual. Masalah di sini tidak menutup halaman lain."""
@@ -274,15 +322,30 @@ class Review:
             self._check_free(request, "auto")
             action = request.get("aksi")
             if action == "urungkan":
+                self._check_free(request, "transcribe")
                 if not self._undo:
                     raise ValidationError("Tidak ada perubahan yang bisa diurungkan.")
-                self._save(project, self._undo[-1])
+                self._restore(project, self._undo[-1])
                 self._undo.pop()
                 return
+            before = _snapshot(project)
             board = _apply(project, action, request.get("data"))
             if board != project.board:
                 self._save(project, board)
-                self._push_undo(project.board)
+                self._push_undo(before)
+
+    def edit_caption(self, request: dict[str, Any]) -> None:
+        """Ubah tampilan caption atau satu kata."""
+        with self._lock:
+            project = self._open()
+            action = request.get("aksi")
+            # Transkripsi yang berjalan menulis ke file kata yang sama.
+            self._check_free(request, "auto", *(["transcribe"] if action == "kata" else []))
+            before = _snapshot(project)
+            _apply_caption(project, action, request.get("data"))
+            if _snapshot(project) != before:
+                self._last_version = _version(project)
+                self._push_undo(before)
 
     def _check_free(self, request: dict[str, Any], *blocking: str) -> None:
         if request.get("versi") != self._last_version:
@@ -326,8 +389,9 @@ class Review:
                     project, state, analysis.load_results(project), text
                 )
                 if board is not None and board != project.board:
+                    before = _snapshot(project)
                     self._save(project, board)
-                    self._push_undo(project.board)
+                    self._push_undo(before)
             else:
                 raise ValidationError("Aksi tidak dikenal.")
             story.save_story(self.folder, state)
@@ -336,8 +400,19 @@ class Review:
     def _save(self, project: pj.Project, board: sb.Storyboard) -> None:
         self._last_version = _version(pj.save_project(project, board))
 
-    def _push_undo(self, board: sb.Storyboard) -> None:
-        self._undo.append(board)
+    def _restore(self, project: pj.Project, before: _Snapshot) -> None:
+        try:
+            for name, old, now in zip(_CAPTION_FILES, before.files, _snapshot(project).files):
+                if old is None:
+                    (self.folder / name).unlink(missing_ok=True)
+                elif old != now:
+                    pj._write_safely(self.folder / name, old)
+        except OSError as error:
+            raise EditorError(f"Gagal mengurungkan: {error.strerror}") from error
+        self._save(project, before.board)
+
+    def _push_undo(self, before: _Snapshot) -> None:
+        self._undo.append(before)
         del self._undo[:-_MAX_UNDO]
 
     # Pekerjaan
@@ -349,12 +424,13 @@ class Review:
             project = self._open()
             if request.get("versi") != self._last_version:
                 raise ConflictError("Storyboard sudah berubah di tempat lain. Halaman dimuat ulang.")
-            kind, folder, before = request.get("jenis"), str(self.folder), project.board
+            kind, folder, before = request.get("jenis"), str(self.folder), _snapshot(project)
+            content = _content(project)
 
             def done(job: Job) -> None:
                 with self._lock:
                     if kind == "preview" and not job.has_failed:
-                        self._preview_of = _content(before)
+                        self._preview_of = content
                     if kind == "auto" and not job.has_failed:
                         self._last_version = _version(pj.open_project(self.folder))
                         self._push_undo(before)
@@ -368,6 +444,11 @@ class Review:
                 ):
                     raise ValidationError("Daftar adegan yang dicoret tidak terbaca.")
                 args = ["ask", folder, "--coret", *labels]
+            elif kind == "transcribe":
+                language = request.get("bahasa")
+                if not isinstance(language, str) or not re.fullmatch(r"[a-z]{2,3}", language):
+                    raise ValidationError("Bahasa tidak dikenal.")
+                args = ["transcribe", folder, "--bahasa", language]
             elif kind == "auto":
                 length = request.get("durasi")
                 args = ["auto", folder]
@@ -418,6 +499,50 @@ class Review:
         return image
 
 
+    def caption_frame(self, shot_id: str, time: float) -> bytes:
+        """Gambar JPEG satu klip beserta captionnya, sama seperti di pratinjau."""
+        with self._frame_slots, tempfile.TemporaryDirectory() as folder:
+            return timeline.render_caption_frame(
+                pj.open_project(self.folder), shot_id, time, Path(folder, "caption.jpg")
+            ).read_bytes()
+
+
+def _apply_caption(project: pj.Project, action: object, data: object) -> None:
+    if not isinstance(data, dict):
+        raise ValidationError("Data edit harus berupa objek.")
+    if action == "gaya":
+        style = captions.load_style(project.folder)
+        # Font dipilih lewat terminal, sama seperti musik dan file pendukung lain.
+        if unknown := data.keys() - (asdict(style).keys() - {"font"}):
+            raise ValidationError(f"Tidak bisa diubah: {', '.join(sorted(unknown))}")
+        changed = replace(style, **data)
+        if changed != style:
+            captions.save_style(project.folder, changed)
+    elif action == "kata":
+        kinds = {"sumber": str, "nomor": int, "teks": str, "mulai": (int, float),
+                 "selesai": (int, float), "tekan": bool, "baru": bool}
+        for name, value in data.items():
+            if name not in kinds:
+                raise ValidationError(f"Tidak bisa diubah: {name}")
+            if not isinstance(value, kinds[name]) or (
+                isinstance(value, bool) and kinds[name] is not bool
+            ):
+                raise ValidationError(f"Isian {name} tidak terbaca.")
+        source_id = data.get("sumber", "")
+        book = speech.load_speech(project.folder)
+        found = speech.words_of(project, book, source_id)
+        changed = speech.edit_words(
+            found, data.get("nomor", 0), text=data.get("teks"), start=data.get("mulai"),
+            end=data.get("selesai"), duration=project.board.sumber[source_id].durasi,
+            emphasis=data.get("tekan"), opens=data.get("baru"),
+        )
+        speech.save_speech(
+            project.folder, replace(book, sumber={**book.sumber, source_id: changed})
+        )
+    else:
+        raise ValidationError("Aksi tidak dikenal.")
+
+
 def _apply(project: pj.Project, action: object, data: object) -> sb.Storyboard:
     """Jalankan satu aksi edit. Nilainya diperiksa oleh modul storyboard."""
     board = project.board
@@ -461,12 +586,32 @@ def _apply(project: pj.Project, action: object, data: object) -> sb.Storyboard:
     raise ValidationError("Aksi tidak dikenal.")
 
 
+def _snapshot(project: pj.Project) -> _Snapshot:
+    files = []
+    for name in _CAPTION_FILES:
+        try:
+            files.append((project.folder / name).read_bytes())
+        except FileNotFoundError:
+            files.append(None)
+        except OSError as error:
+            raise EditorError(f"Gagal membaca {name}: {error.strerror}") from error
+    return _Snapshot(project.board, tuple(files))
+
+
 def _version(project: pj.Project) -> str:
-    return hashlib.sha256(project.saved).hexdigest()[:16]
+    parts = (project.saved, *_snapshot(project).files)
+    return hashlib.sha256(b"".join(
+        hashlib.sha256(part or b"").digest() for part in parts
+    )).hexdigest()[:16]
 
 
-def _content(board: sb.Storyboard) -> str:
-    return sb.content_hash(board, {})
+def _content(project: pj.Project) -> str:
+    """Isi yang terlihat di pratinjau, untuk tahu apakah pratinjau masih sesuai."""
+    try:
+        caption = captions.caption_print(project)
+    except EditorError:
+        caption = "rusak"
+    return sb.content_hash(project.board, {} if caption is None else {"caption": caption})
 
 
 # --- Server -------------------------------------------------------------------
@@ -518,18 +663,21 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if not self._is_signed_in():
             return
+        review = self.server.review
         if url.path in _STATIC:
             name, kind = _STATIC[url.path]
             self._send(HTTPStatus.OK, (_HERE / name).read_bytes(), kind)
         elif url.path == "/api/keadaan":
             self._answer(lambda: None)
         elif url.path == "/gambar":
-            self._send_frame(query)
+            self._send_frame(query, review.frame, "sumber")
+        elif url.path == "/caption.jpg":
+            self._send_frame(query, review.caption_frame, "klip")
         elif match := _SHEET.fullmatch(url.path):
             self._send_sheet(match[1])
         elif url.path in ("/pratinjau.mp4", "/hasil.mp4"):
             name = timeline.PREVIEW_FILE if url.path == "/pratinjau.mp4" else RESULT_FILE
-            self._send_video(self.server.review.folder / name)
+            self._send_video(review.folder / name)
         else:
             self._error(HTTPStatus.NOT_FOUND, "Tidak ditemukan.")
 
@@ -559,6 +707,8 @@ class _Handler(BaseHTTPRequestHandler):
         path = urlsplit(self.path).path
         if path == "/api/edit":
             self._answer(lambda: review.edit(data))
+        elif path == "/api/caption":
+            self._answer(lambda: review.edit_caption(data))
         elif path == "/api/cerita":
             self._answer(lambda: review.tell_story(data))
         elif path == "/api/mulai":
@@ -625,10 +775,12 @@ class _Handler(BaseHTTPRequestHandler):
             return
         self._send(HTTPStatus.OK, image, "image/jpeg")
 
-    def _send_frame(self, query: dict[str, list[str]]) -> None:
+    def _send_frame(
+        self, query: dict[str, list[str]], make: Callable[[str, float], bytes], name: str
+    ) -> None:
         try:
             time = float(query.get("waktu", [""])[0])
-            image = self.server.review.frame(query.get("sumber", [""])[0], time)
+            image = make(query.get(name, [""])[0], time)
         except (ValueError, EditorError):
             self._error(HTTPStatus.NOT_FOUND, "Gambar tidak ditemukan.")
             return

@@ -4,6 +4,7 @@
 const $ = (id) => document.getElementById(id);
 let state = null;
 let selected = null; // ID klip yang sedang diubah
+let word = null; // kata caption yang sedang diperbaiki: {klip, sumber, nomor}
 let dragged = null;
 let timer = null;
 let queue = Promise.resolve();
@@ -121,6 +122,7 @@ function send(path, body = {}) {
 
 const edit = (aksi, data = {}) => send("/api/edit", { aksi, data });
 const tell = (aksi, data = {}) => send("/api/cerita", { aksi, data });
+const tellCaption = (aksi, data = {}) => send("/api/caption", { aksi, data });
 const start = (jenis, extra = {}) => send("/api/mulai", { jenis, ...extra });
 
 async function refresh() {
@@ -157,12 +159,14 @@ function draw() {
   $("setujui").textContent = state.disetujui ? "Sudah disetujui" : "Setujui";
   $("render").disabled = running || !state.disetujui;
   $("render").title = state.disetujui ? "" : "Setujui storyboard dulu";
-  $("analisis").disabled = $("otomatis").disabled = $("minta-1").disabled = running;
+  $("analisis").disabled = $("otomatis").disabled = $("minta-1").disabled =
+    $("transkripsikan").disabled = running;
   drawJob();
   drawClips();
   drawEditor();
   drawPreview();
   drawSettings();
+  drawCaption();
   drawSources();
   drawStory();
 }
@@ -170,6 +174,7 @@ function draw() {
 const JOB_NAMES = {
   preview: "Membuat pratinjau", render: "Merender hasil akhir",
   analyze: "Menganalisis adegan", auto: "Menyusun otomatis", ask: "Membuat permintaan 1",
+  transcribe: "Mentranskripsi ucapan",
 };
 
 function drawJob() {
@@ -334,6 +339,112 @@ function drawSettings() {
     `Subtitle: ${settings.subtitle || "tidak ada"}. File ini dipilih lewat perintah set di terminal.`;
 }
 
+const CAPTION_STYLE = ["kata", "huruf", "warna", "warna_tekan", "ukuran", "tegak", "mendatar",
+  "cahaya", "latar", "tanda_baca", "aktif"];
+const UNITS = { ukuran: "% tinggi", tegak: "% dari atas", mendatar: "% dari kiri", cahaya: "", latar: "" };
+
+function drawCaption() {
+  const caption = state.caption;
+  $("caption-kesalahan").textContent = caption.kesalahan || "";
+  $("caption-isi").hidden = !caption.gaya;
+  if (!caption.gaya) return;
+  if (!$("caption-huruf").options.length) {
+    $("caption-huruf").append(...caption.huruf.map((name) => make("option", { value: name, textContent: name })));
+  }
+  for (const name of CAPTION_STYLE) {
+    const field = $(`caption-${name}`);
+    const value = caption.gaya[name];
+    if (field.type === "checkbox") field.checked = value;
+    else fill(field.id, field.type === "color" ? `#${value.toLowerCase()}` : value);
+    if (name in UNITS) $(`nilai-${name}`).textContent = field.value + UNITS[name];
+  }
+  $("font-caption").textContent =
+    `Font: ${caption.font}. Font lain dipilih lewat perintah caption --font di terminal.`;
+  $("transkripsi").hidden = !caption.belum.length;
+  $("belum-transkripsi").textContent = `Belum ditranskripsi: ${caption.belum.join(", ")}.`;
+  const found = findWord();
+  if (!found) word = null;
+  drawWords(caption);
+  drawWordEditor(found);
+  drawCaptionImage(caption, found);
+}
+
+// Caption dan kata yang sedang dipilih, atau null bila sudah tidak ada.
+function findWord() {
+  const clip = word && state.caption.klip.find((item) => item.id === word.klip && item.sumber === word.sumber);
+  for (const caption of clip ? clip.caption : []) {
+    const item = caption.kata.find((one) => one.nomor === word.nomor);
+    if (item) return { clip, caption, item };
+  }
+  return null;
+}
+
+function drawWords(caption) {
+  $("petunjuk-kata").hidden = !caption.klip.some((clip) => clip.caption.length);
+  if (isSame("kata", caption.klip, caption.belum, word)) return;
+  const list = $("daftar-caption");
+  const focused = list.contains(document.activeElement) && document.activeElement.dataset.word;
+  list.hidden = !caption.klip.length;
+  list.replaceChildren(...caption.klip.map((clip, index) => {
+    const rows = clip.caption.map((item) => make("li", {},
+      make("time", { textContent: seconds(clip.awal + item.mulai) }),
+      make("span", { className: "words" }, ...item.kata.map((one) => {
+        const button = make("button", { type: "button", textContent: one.teks,
+          className: `word${one.tekan ? " strong" : ""}${one.yakin < 0.5 ? " unsure" : ""}` });
+        const target = { klip: clip.id, sumber: clip.sumber, nomor: one.nomor };
+        button.dataset.word = `${clip.id} ${one.nomor}`;
+        button.setAttribute("aria-pressed", String(JSON.stringify(target) === JSON.stringify(word)));
+        if (one.tekan) button.title = "Ditekankan";
+        button.addEventListener("click", () => {
+          word = target;
+          draw();
+        });
+        return button;
+      }))));
+    const empty = clip.bisu ? "Klip ini dibisukan, jadi tanpa caption."
+      : caption.belum.includes(clip.sumber) ? "Belum ditranskripsi." : "Tidak ada ucapan.";
+    return make("li", {}, make("h3", { textContent: `${index + 1}. ${clip.id} (${clip.sumber})` }),
+      rows.length ? make("ol", {}, ...rows) : make("p", { className: "hint", textContent: empty }));
+  }));
+  if (focused) {
+    const again = [...list.querySelectorAll(".word")].find((button) => button.dataset.word === focused);
+    (again || list).focus();
+  }
+}
+
+function drawWordEditor(found) {
+  $("edit-kata").hidden = !found;
+  if (!found) return;
+  const { clip, item } = found;
+  // Isian milik kata sebelumnya tidak boleh terbawa ke kata ini.
+  if (!isSame("kata-dipilih", word)) {
+    for (const id of ["kata-teks", "kata-mulai", "kata-selesai"]) delete $(id).dataset.dirty;
+  }
+  $("judul-kata").textContent = `Kata ${item.nomor} di video ${clip.sumber}`;
+  fill("kata-teks", item.teks);
+  fill("kata-mulai", item.mulai);
+  fill("kata-selesai", item.selesai);
+  $("kata-tekan").checked = item.tekan;
+  $("kata-baru").checked = item.baru;
+  $("putar-kata").disabled = !state.pratinjau;
+  $("putar-kata").title = state.pratinjau ? "" : "Buat pratinjau dulu";
+}
+
+function drawCaptionImage(caption, found) {
+  const clip = found ? found.clip : caption.klip.find((item) => item.caption.length);
+  const image = $("gambar-caption");
+  image.parentElement.hidden = !clip || Boolean(caption.kesalahan);
+  if (image.parentElement.hidden) return;
+  const item = found ? found.caption : clip.caption[0];
+  $("ket-gambar").textContent = caption.gaya.aktif
+    ? `Tampilan di video, detik ${seconds(clip.awal + item.lihat)}`
+    : "Caption belum dinyalakan, jadi tidak terlihat di video.";
+  const shot = state.shots.find((one) => one.id === clip.id);
+  if (isSame("gambar-caption", caption.gaya, caption.font, item, shot, state.pengaturan)) return;
+  setImage(image, `/caption.jpg?klip=${encodeURIComponent(clip.id)}&waktu=${item.lihat.toFixed(3)}` +
+    `&v=${state.versi}`, true);
+}
+
 function drawSources() {
   const notes = state.cerita.catatan || {};
   if (isSame("sumber", state.sumber, notes)) return;
@@ -491,6 +602,43 @@ for (const [id, name] of Object.entries(SETTINGS)) {
 for (const id of ["bingkai", "warna"]) {
   $(id).addEventListener("change", (event) => edit("pengaturan", { [id]: event.target.value }));
 }
+
+for (const name of CAPTION_STYLE) {
+  onChange(`caption-${name}`, (field) => tellCaption("gaya", {
+    [name]: field.type === "checkbox" ? field.checked
+      : field.type === "color" ? field.value.slice(1).toUpperCase()
+      : field.tagName === "SELECT" ? field.value : number(field),
+  }));
+  if (name in UNITS) {
+    $(`caption-${name}`).addEventListener("input", (event) => {
+      $(`nilai-${name}`).textContent = event.target.value + UNITS[name];
+    });
+  }
+}
+const editWord = (data) => word && tellCaption("kata", { sumber: word.sumber, nomor: word.nomor, ...data });
+onChange("kata-teks", (field) => {
+  if (field.value.trim()) editWord({ teks: field.value });
+  else draw(); // menghapus kata hanya lewat tombolnya
+});
+onChange("kata-mulai", (field) => editWord({ mulai: number(field) }));
+onChange("kata-selesai", (field) => editWord({ selesai: number(field) }));
+$("kata-tekan").addEventListener("change", (event) => editWord({ tekan: event.target.checked }));
+$("kata-baru").addEventListener("change", (event) => editWord({ baru: event.target.checked }));
+$("hapus-kata").addEventListener("click", async () => {
+  // Kata berikutnya memakai nomor yang sama, jadi pilihannya dilepas dulu.
+  const result = editWord({ teks: "" });
+  word = null;
+  await result;
+  $("daftar-caption").focus();
+});
+$("putar-kata").addEventListener("click", () => {
+  const { clip, caption } = findWord();
+  const video = $("pratinjau");
+  video.currentTime = Math.max(clip.awal + caption.mulai - 0.3, 0);
+  video.play();
+  video.scrollIntoView({ block: "center" });
+});
+$("transkripsikan").addEventListener("click", () => start("transcribe", { bahasa: $("bahasa").value }));
 
 const step = (by) => {
   const index = state.shots.findIndex((shot) => shot.id === selected);

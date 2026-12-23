@@ -51,6 +51,7 @@ class Piece:
     teks: str
     mulai: float
     tekan: bool
+    nomor: int = 0  # nomor kata di video sumber, untuk halaman review
 
 
 @dataclass(frozen=True)

@@ -80,6 +80,65 @@
     </section>
   </aside>
 
+  <section id="caption" aria-labelledby="judul-caption">
+    <h2 id="judul-caption">Caption</h2>
+    <p class="hint">Kata muncul saat diucapkan. Ucapan dikenali di komputer ini, tanpa internet.</p>
+    <p id="caption-kesalahan" class="bad" role="status"></p>
+    <div id="caption-isi">
+      <div class="row">
+        <label class="check"><input id="caption-aktif" type="checkbox"> Tampilkan caption di video</label>
+      </div>
+      <div id="transkripsi" class="row">
+        <span id="belum-transkripsi"></span>
+        <label>Bahasa <select id="bahasa"><option value="id">Indonesia</option><option value="en">Inggris</option></select></label>
+        <button id="transkripsikan" type="button">Transkripsi ucapan</button>
+      </div>
+      <div class="caption-kerja">
+        <div>
+          <p id="petunjuk-kata" class="hint">Pilih kata untuk memperbaiki atau menekankannya. Kata bergaris
+            putus-putus kurang yakin, jadi sebaiknya diperiksa.</p>
+          <ol id="daftar-caption" tabindex="-1"></ol>
+        </div>
+        <div id="caption-panel">
+          <figure><img id="gambar-caption" alt="Contoh tampilan caption"><figcaption id="ket-gambar"></figcaption></figure>
+          <div id="edit-kata" hidden>
+            <h3 id="judul-kata"></h3>
+            <label>Teks (boleh lebih dari satu kata) <input id="kata-teks" type="text" maxlength="200" autocomplete="off"></label>
+            <div class="grid">
+              <label>Mulai (dtk) <input id="kata-mulai" type="number" min="0" step="0.01"></label>
+              <label>Selesai (dtk) <input id="kata-selesai" type="number" min="0" step="0.01"></label>
+            </div>
+            <label class="check"><input id="kata-tekan" type="checkbox"> Tekankan kata ini</label>
+            <label class="check"><input id="kata-baru" type="checkbox"> Mulai caption baru di sini</label>
+            <div class="row">
+              <button id="putar-kata" type="button">Putar di pratinjau</button>
+              <button id="hapus-kata" type="button" class="danger">Hapus kata</button>
+            </div>
+          </div>
+        </div>
+      </div>
+      <h3>Tampilan caption</h3>
+      <div id="gaya-caption">
+        <label>Kata per caption <input id="caption-kata" type="number" min="1" max="6" step="1"></label>
+        <label>Huruf <select id="caption-huruf"></select></label>
+        <label>Warna <input id="caption-warna" type="color"></label>
+        <label>Warna penekanan <input id="caption-warna_tekan" type="color"></label>
+        <label><span>Ukuran: <output id="nilai-ukuran"></output></span>
+          <input id="caption-ukuran" type="range" min="2" max="12" step="0.1"></label>
+        <label><span>Posisi tegak: <output id="nilai-tegak"></output></span>
+          <input id="caption-tegak" type="range" min="8" max="92" step="1"></label>
+        <label><span>Posisi mendatar: <output id="nilai-mendatar"></output></span>
+          <input id="caption-mendatar" type="range" min="25" max="75" step="1"></label>
+        <label><span>Cahaya: <output id="nilai-cahaya"></output></span>
+          <input id="caption-cahaya" type="range" min="0" max="100" step="5"></label>
+        <label><span>Latar gelap: <output id="nilai-latar"></output></span>
+          <input id="caption-latar" type="range" min="0" max="100" step="5"></label>
+        <label class="check"><input id="caption-tanda_baca" type="checkbox"> Tampilkan tanda baca</label>
+      </div>
+      <p id="font-caption" class="hint"></p>
+    </div>
+  </section>
+
   <section id="video" aria-labelledby="judul-video">
     <h2 id="judul-video">Video di proyek ini</h2>
     <div class="row">

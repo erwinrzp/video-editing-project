@@ -112,6 +112,7 @@ def split_words(
 
     Kata yang terpotong di tepi klip ikut bila sedikitnya setengahnya terdengar.
     """
+    numbers = {id(word): number for number, word in enumerate(words, start=1)}
     heard = [
         word for word in words if start <= (word.mulai + word.selesai) / 2 < start + length
     ]
@@ -124,7 +125,7 @@ def split_words(
     ready = [
         (pieces, group[-1].selesai - start) for group in groups
         if (pieces := tuple(
-            ca.Piece(text, max(word.mulai - start, 0.0), word.tekan)
+            ca.Piece(text, max(word.mulai - start, 0.0), word.tekan, numbers[id(word)])
             for word in group if (text := _clean(word.teks, style))
         ))
     ]

@@ -1,13 +1,14 @@
-"""Pengujian ucapan per kata. whisper.cpp diganti program tiruan, tanpa model."""
+"""Pengujian ucapan per kata dan caption. whisper.cpp diganti program tiruan, tanpa model."""
 
 import json
 import sys
+import threading
 import unittest
 from dataclasses import replace
 from unittest import mock
 
 from test_director import (
-    ROOT, CommandLineTests, DirectorTestCase, RenderTestCase, ffmpeg_raw, make_video,
+    ROOT, SRT, CommandLineTests, DirectorTestCase, RenderTestCase, WebTests, ffmpeg_raw, make_video,
 )
 
 from director import caption_ass as ca
@@ -16,6 +17,7 @@ from director import project as pj
 from director import speech as sp
 from director import storyboard as sb
 from director import timeline as tl
+from director import web
 from editor.errors import EditorError, FFmpegError, ValidationError
 
 # Meniru whisper-cli: memeriksa argumennya, mencatat panggilan, lalu menulis JSON.
@@ -640,7 +642,197 @@ class CaptionCommandTests(CaptionRenderCase):
             self.assertEqual(file.read_text(), content)
 
 
-del CommandLineTests, DirectorTestCase, RenderTestCase  # agar tes milik test_director tidak dijalankan dua kali
+class CaptionFrameTests(CaptionRenderCase):
+    """Gambar contoh harus sama dengan frame yang sama di pratinjau."""
+
+    def difference(self, first, second):
+        return sum(abs(a - b) for a, b in zip(first, second)) / len(first)
+
+    def test_same_as_preview(self):
+        project = self.captioned(*CaptionRenderTests.WORDS)
+        subtitle = self.dir / "teks.srt"
+        subtitle.write_text(SRT, "utf-8")
+        board = sb.change_shot(project.board, "shot-01", mulai=0.4)
+        board = sb.move_shot(board, "shot-01", 2)
+        board = sb.change_settings(board, fps=29.97, subtitle=str(subtitle), fade_akhir=0.1)
+        project = self.save(pj.open_project(self.folder), board)
+        tl.render_preview(project, self.log.append)
+        first = board.frame_counts()[0]
+        for shot, frame in (("shot-02", 3), ("shot-01", 3), ("shot-01", 5), ("shot-01", 24),
+                            ("shot-01", 30)):
+            with self.subTest(shot, frame=frame):
+                image = tl.render_caption_frame(
+                    project, shot, (frame + 0.5) * 1001 / 30000, self.dir / "contoh.jpg")
+                number = frame + (first if shot == "shot-01" else 0)
+                raw = ("-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "gray", "-")
+                wanted = ffmpeg_raw("-i", self.folder / tl.PREVIEW_FILE, "-vf",
+                                    f"select=eq(n\\,{number})", *raw)
+                found = ffmpeg_raw("-i", image, *raw)
+                self.assertEqual(len(found), len(wanted))
+                self.assertLess(self.difference(found, wanted), 1.5)
+
+    def test_bad_requests(self):
+        project = self.captioned(*CaptionRenderTests.WORDS)
+        for shot, time in (("shot-09", 0), ("shot-01", -1), ("shot-01", 99),
+                           ("shot-01", float("nan"))):
+            with self.subTest(shot, time=time), self.assertRaises(ValidationError):
+                tl.render_caption_frame(project, shot, time, self.dir / "x.jpg")
+        self.assertFalse((self.dir / "x.jpg").exists())
+        tl.render_caption_frame(project, "shot-01", 3, self.dir / "x.jpg")  # tepat di ujung
+
+
+class CaptionWebTests(CaptionRenderCase):
+    ask, state, post, finish = WebTests.ask, WebTests.state, WebTests.post, WebTests.finish
+    edit = WebTests.edit
+
+    def setUp(self):
+        super().setUp()
+        self.captioned(*CaptionRenderTests.WORDS)
+        self.server = web.ReviewServer(self.folder)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.cookie = f"{self.server.cookie}={self.server.code}"
+
+    def caption(self, action, expected=200, version=None, **data):
+        return self.post("/api/caption", expected, version, aksi=action, data=data)
+
+    def words(self, state=None):
+        clips = (state or self.state())["caption"]["klip"]
+        return [[word["teks"] for word in item["kata"]] for item in clips[0]["caption"]]
+
+    def test_state(self):
+        project = pj.open_project(self.folder)
+        self.save(project, sb.add_shot(project.board, "V01", 0.95, 3))
+        state = self.state()["caption"]
+        self.assertEqual((state["belum"], state["kesalahan"], state["font"]),
+                         (["V02"], None, "Inter Bold"))
+        self.assertEqual([len(clip["caption"]) for clip in state["klip"]], [2, 0, 1])
+        last = state["klip"][2]
+        self.assertEqual(last["awal"], 5)
+        # Nomor kata mengikuti video sumber, walaupun klipnya tidak mulai dari awal.
+        self.assertEqual([(word["nomor"], word["teks"]) for word in last["caption"][0]["kata"]],
+                         [(2, "dua"), (3, "tiga")])
+        for item in state["klip"][0]["caption"]:
+            self.assertTrue(item["kata"][-1]["mulai"] < item["lihat"] < item["selesai"])
+
+    def test_word_edits_and_undo(self):
+        speech_file = self.folder / sp.SPEECH_FILE
+        first = speech_file.read_bytes()
+        self.edit("setujui")
+        state = self.caption("kata", sumber="V01", nomor=2, teks="dua puluh")
+        self.assertEqual(self.words(state), [["satu", "dua"], ["puluh", "tiga"]])
+        self.assertFalse(state["disetujui"])
+        self.caption("kata", sumber="V01", nomor=1, tekan=True)
+        self.caption("kata", sumber="V01", nomor=2, baru=True)
+        self.caption("kata", sumber="V01", nomor=4, mulai=1.6, selesai=2)
+        self.caption("kata", sumber="V01", nomor=3, teks="")
+        words = sp.load_speech(self.folder).sumber["V01"].kata
+        self.assertEqual([(w.teks, w.tekan, w.baru) for w in words],
+                         [("satu", True, False), ("dua", False, True), ("tiga", False, False)])
+        self.assertEqual((words[2].mulai, words[2].selesai), (1.6, 2))
+        for _ in range(5):
+            state = self.edit("urungkan")
+        self.assertEqual(speech_file.read_bytes(), first)
+        self.assertTrue(state["disetujui"])
+
+    def test_style_and_undo(self):
+        (self.folder / cp.CAPTION_FILE).unlink()
+        self.caption("gaya", aktif=True, kata=1, warna_tekan="FF0000", tegak=60, huruf="kapital")
+        style = cp.load_style(self.folder)
+        self.assertEqual((style.aktif, style.kata, style.warna_tekan), (True, 1, "FF0000"))
+        self.edit("pengaturan", fps=25)
+        self.edit("urungkan")
+        self.assertEqual(cp.load_style(self.folder), style)
+        self.assertFalse(self.edit("urungkan")["bisa_urungkan"])
+        self.assertFalse((self.folder / cp.CAPTION_FILE).exists())
+
+    def test_bad_edits_change_nothing(self):
+        files = [self.folder / name for name in (cp.CAPTION_FILE, sp.SPEECH_FILE, pj.PROJECT_FILE)]
+        before = [file.read_bytes() for file in files]
+        good = {"sumber": "V01", "nomor": 1}
+        for action, data in (
+            ("lain", {}), ("gaya", {"font": "/etc/passwd"}), ("gaya", {"kata": 9}),
+            ("gaya", {"kata": "2"}), ("gaya", {"warna": "merah"}), ("gaya", {"warna": None}),
+            ("gaya", {"tegak": None}), ("gaya", {"aktif": 1}), ("gaya", {"lain": 1}), ("kata", {}),
+            ("kata", good), ("kata", {**good, "nomor": "1", "teks": "x"}),
+            ("kata", {**good, "nomor": True, "teks": "x"}), ("kata", {**good, "nomor": 9, "teks": "x"}),
+            ("kata", {**good, "sumber": [], "teks": "x"}), ("kata", {**good, "sumber": "V02", "teks": "x"}),
+            ("kata", {**good, "sumber": "V09", "teks": "x"}), ("kata", {**good, "teks": None}),
+            ("kata", {**good, "teks": "x" * 9999}), ("kata", {**good, "mulai": None}),
+            ("kata", {**good, "selesai": 1.2}), ("kata", {**good, "tekan": "ya"}),
+            ("kata", {"sumber": "V01", "nomor": 3, "selesai": 99}), ("kata", {**good, "yakin": 1}),
+        ):
+            with self.subTest(action, data=data):
+                self.assertIn("kesalahan", self.caption(action, 400, **data))
+        self.post("/api/caption", 400, aksi="gaya", data=[])
+        self.assertEqual([file.read_bytes() for file in files], before)
+        self.assertFalse(self.state()["bisa_urungkan"])
+        self.assertEqual(self.ask("POST", "/api/caption", {}, Cookie=None)[0].status, 403)
+        self.assertEqual(self.ask("POST", "/api/caption", {}, Origin="https://x.example")[0].status, 403)
+
+    def test_changes_from_terminal_are_noticed(self):
+        """Kata yang diubah lewat terminal tidak tertimpa halaman yang sudah lama."""
+        old = self.caption("gaya", kata=1)["versi"]
+        self.put(pj.open_project(self.folder), *CaptionRenderTests.WORDS[:2])
+        self.caption("kata", 409, version=old, sumber="V01", nomor=1, teks="x")
+        self.assertFalse(self.state()["bisa_urungkan"])
+        self.assertEqual(self.words(), [["satu"], ["dua"]])
+
+    def test_broken_files_do_not_close_the_page(self):
+        (self.folder / cp.CAPTION_FILE).write_text("{")
+        state = self.state()
+        self.assertIn("rusak", state["caption"]["kesalahan"])
+        self.assertEqual(len(state["shots"]), 2)
+        self.caption("gaya", 400, kata=1)
+        self.assertEqual((self.folder / cp.CAPTION_FILE).read_text(), "{")
+        cp.save_style(self.folder, cp.CaptionStyle(aktif=True))
+        self.assertIn("日", self.caption("kata", sumber="V01", nomor=1, teks="日本")
+                      ["caption"]["kesalahan"])
+
+    def test_image(self):
+        shown = self.ask("GET", "/caption.jpg?klip=shot-01&waktu=0.8")
+        self.assertEqual((shown[0].status, shown[1][:2]), (200, b"\xff\xd8"))
+        self.assertNotEqual(self.ask("GET", "/caption.jpg?klip=shot-01&waktu=0.2")[1], shown[1])
+        for query in ("klip=shot-01", "klip=shot-01&waktu=nan", "klip=x&waktu=0", "waktu=0",
+                      "klip=shot-01&waktu=99"):
+            with self.subTest(query):
+                self.assertEqual(self.ask("GET", f"/caption.jpg?{query}")[0].status, 404)
+        self.assertEqual(self.ask("GET", "/caption.jpg?klip=shot-01&waktu=0", Cookie=None)[0].status, 403)
+
+    def test_preview_knows_about_captions(self):
+        self.assertTrue(self.finish("preview")["pratinjau"]["cocok"])
+        self.assertFalse(self.caption("gaya", tegak=70)["pratinjau"]["cocok"])
+        self.assertTrue(self.edit("urungkan")["pratinjau"]["cocok"])
+
+    def test_transcribe(self):
+        studio_file = self.dir / "studio_tiruan.py"
+        studio_file.write_text(
+            f"import sys, pathlib\nsys.path.insert(0, {str(ROOT)!r})\nimport studio\n"
+            "from director import speech\n"
+            f"speech.MODEL_FOLDER = pathlib.Path({str(self.tools)!r})\n"
+            f"speech.find_program = lambda: {str(self.program)!r}\n"
+            "sys.exit(studio.main(sys.argv[1:]))\n", "utf-8")
+        for language in (None, "--ulang", "ID", 1):
+            self.post("/api/mulai", 400, jenis="transcribe", bahasa=language)
+        with mock.patch.object(web, "_STUDIO", studio_file):
+            state = self.finish("transcribe", bahasa="id")
+        self.assertEqual(state["pekerjaan"]["status"], "selesai", state["pekerjaan"])
+        self.assertEqual(state["caption"]["belum"], [])
+        self.assertEqual(self.words(state), [["satu", "dua"], ["tiga"]])  # yang lama tetap
+        self.assertFalse(state["bisa_urungkan"])  # mengurungkan akan membuang transkripsi
+
+    def test_words_are_locked_while_transcribing(self):
+        self.caption("gaya", kata=1)
+        self.server.review._job = mock.Mock(kind="transcribe", is_running=True, stop=lambda: None,
+                                            to_dict=lambda: None)
+        self.caption("kata", 409, sumber="V01", nomor=1, teks="x")
+        self.edit("urungkan", 409)
+        self.caption("gaya", kata=2)
+
+
+# Agar tes milik test_director tidak dijalankan dua kali.
+del CommandLineTests, DirectorTestCase, RenderTestCase, WebTests
 
 if __name__ == "__main__":
     unittest.main()

@@ -53,6 +53,7 @@ _SEGMENT_ARGS = (
 )
 _STEREO = f"aresample={AUDIO_RATE},aformat=sample_fmts=fltp:channel_layouts=stereo"
 _TAG_BT709 = "setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709"
+_BURN_CAPTION = "subtitles=filename=caption.ass:fontsdir=font"
 _TO_BT709 = f"scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,{_TAG_BT709}"
 
 Report = Callable[[str], None]
@@ -132,15 +133,49 @@ def render_final(
 def render_preview(project: pj.Project, report: Report = print) -> Path:
     """Render cepat resolusi 540p. Tidak pernah dipakai untuk hasil akhir."""
     check_project(project)
-    settings = project.board.pengaturan
+    return _render(
+        replace(project, board=_small_board(project.board)), project.folder / PREVIEW_FILE, _PREVIEW_CODEC_ARGS, report
+    )
+
+
+def render_caption_frame(project: pj.Project, shot_id: str, time: float, output: Path) -> Path:
+    """Satu gambar 540p dari sebuah klip beserta captionnya, untuk menilai tampilan.
+
+    time dihitung dari awal klip. Fade tidak ikut, agar tulisannya selalu terlihat.
+    """
+    board = _small_board(project.board)
+    counts, rate = board.frame_counts(), board.pengaturan.frame_rate
+    index = board.find(shot_id)
+    if not math.isfinite(time) or not 0 <= time * rate <= counts[index]:
+        raise ValidationError(f"Waktu {time} di luar klip {shot_id}.")
+    shot, number = board.shots[index], min(int(time * rate), counts[index] - 1)
+    alone = replace(project, board=replace(board, shots=(shot,)))
+    job = _jobs(alone)[0]
+    assets = pj.assets_of(project)
+    source, cut, lead = _clip_input(job, float(shot.mulai + number / rate), 1)
+    # Klip dibaca mulai dari gambar yang diminta; waktu captionnya lalu disesuaikan.
+    plain = replace(job, caption=None, fade_in=0, fade_out=0, offset=sum(counts[:index]) + number)
+    filters = _picture_filters(board.pengaturan, plain, assets)
+    with tempfile.TemporaryDirectory() as folder:
+        workspace = Path(folder)
+        _copy_assets(assets, workspace)
+        if job.caption is not None:
+            _copy_caption(job, workspace)
+            filters += f",setpts=N+{number},{_BURN_CAPTION}"
+        return ffmpeg.render([
+            *source, "-filter_complex",
+            f"[0:{job.info.index}]trim=start={cut - lead:.6f},setpts=PTS-{cut:.6f}/TB,{filters}",
+            "-frames:v", "1", "-update", "1", "-q:v", "3",
+        ], output, cwd=workspace)
+
+
+def _small_board(board: sb.Storyboard) -> sb.Storyboard:
+    settings = board.pengaturan
     ratio = min(PREVIEW_SHORT_SIDE / min(settings.lebar, settings.tinggi), 1)
-    small = sb.change_settings(
-        project.board,
+    return sb.change_settings(
+        board,
         lebar=max(round(settings.lebar * ratio / 2) * 2, 64),
         tinggi=max(round(settings.tinggi * ratio / 2) * 2, 64),
-    )
-    return _render(
-        replace(project, board=small), project.folder / PREVIEW_FILE, _PREVIEW_CODEC_ARGS, report
     )
 
 
@@ -225,27 +260,16 @@ def _render_segment(
 ) -> _Segment:
     settings = project.board.pengaturan
     rate = settings.frame_rate
-    start, length = job.shot.mulai, float(job.frames / rate) + 1  # cadangan 1 detik
-    # Gambar dibaca sedikit lebih awal, sebab titik potong bisa jatuh di antara dua
-    # frame. Frame yang sedang tayang saat itu ikut dipakai sebagai frame pertama.
-    lead = min(start, 2 / max(job.info.fps, 1) + 0.01)
-    if job.info.is_seekable:
-        source = ["-ss", f"{start - lead:.6f}", "-t", f"{lead + length:.6f}", "-i", str(job.path)]
-        cut = lead
-    else:
-        # Tanpa indeks keyframe, lompatan cepat bisa meleset. Baca dari awal.
-        source, cut = ["-i", str(job.path)], start
+    length = float(job.frames / rate) + 1  # cadangan 1 detik
+    source, cut, lead = _clip_input(job, job.shot.mulai, length)
     graph = (
         f"[0:{job.info.index}]trim=start={cut - lead:.6f}:end={cut + length:.6f},"
         f"setpts=PTS-{cut:.6f}/TB,{_picture_filters(settings, job, assets)}[video];"
         + _sound_filters(job, rate, f"atrim=start={cut:.6f}:end={cut + length:.6f},"
                                     f"asetpts=PTS-{cut:.6f}/TB,")
     )
-    if job.caption is not None and job.font is not None:
-        fonts = workspace / "font"
-        fonts.mkdir(exist_ok=True)
-        shutil.copyfile(job.font, fonts / f"huruf{job.font.suffix.lower()}")
-        (workspace / "caption.ass").write_text(job.caption, "utf-8")
+    if job.caption is not None:
+        _copy_caption(job, workspace)
     segment = project.cache / f"{key}.mov"
     hashes = _render_checked(
         [
@@ -261,6 +285,18 @@ def _render_segment(
         json.dumps({"isi": pj.fingerprint(segment), "frame": hashes}).encode(),
     )
     return _Segment(segment, hashes)
+
+
+def _clip_input(job: _Job, start: float, length: float) -> tuple[list[str], float, float]:
+    """Argumen input FFmpeg, titik potong di dalam input itu, dan lebihan di depannya."""
+    # Gambar dibaca sedikit lebih awal, sebab titik potong bisa jatuh di antara dua
+    # frame. Frame yang sedang tayang saat itu ikut dipakai sebagai frame pertama.
+    lead = min(start, 2 / max(job.info.fps, 1) + 0.01)
+    if job.info.is_seekable:
+        return ["-ss", f"{start - lead:.6f}", "-t", f"{lead + length:.6f}",
+                "-i", str(job.path)], lead, lead
+    # Tanpa indeks keyframe, lompatan cepat bisa meleset. Baca dari awal.
+    return ["-i", str(job.path)], start, lead
 
 
 def _join(
@@ -330,7 +366,7 @@ def _picture_filters(settings: sb.Settings, job: _Job, assets: dict[str, Path]) 
         name = f"subtitle{assets['subtitle'].suffix.lower()}"
         parts.append(f"setpts=N+{job.offset},subtitles=filename={name},setpts=N")
     if job.caption is not None:
-        parts.append("subtitles=filename=caption.ass:fontsdir=font")
+        parts.append(_BURN_CAPTION)
     if job.fade_in:
         parts.append(f"fade=t=in:s=0:n={job.fade_in}")
     if job.fade_out:
@@ -531,6 +567,14 @@ def _copy_assets(assets: dict[str, Path], workspace: Path) -> None:
     if "subtitle" in assets:
         file = assets["subtitle"]
         shutil.copyfile(file, workspace / f"subtitle{file.suffix.lower()}")
+
+
+def _copy_caption(job: _Job, workspace: Path) -> None:
+    assert job.caption is not None and job.font is not None
+    fonts = workspace / "font"
+    fonts.mkdir(exist_ok=True)
+    shutil.copyfile(job.font, fonts / f"huruf{job.font.suffix.lower()}")
+    (workspace / "caption.ass").write_text(job.caption, "utf-8")
 
 
 def _protected_files(project: pj.Project) -> list[Path]:
