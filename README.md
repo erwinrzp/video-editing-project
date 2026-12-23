@@ -196,6 +196,29 @@ python studio.py caption output/proyek/liburan --kata 3 --ukuran 6 --tegak 60 --
 python studio.py preview output/proyek/liburan
 ```
 
+Tampilan dan animasinya bisa dipilih di halaman `web`, lengkap dengan contoh yang bergerak, atau
+lewat terminal:
+
+```bash
+# Gaya siap pakai: cahaya, redup-menyala, mesin-ketik, atau diam
+python studio.py caption output/proyek/liburan --siap-pakai redup-menyala
+
+# Atau pilih sendiri animasi caption masuk, tiap kata, dan caption keluar
+python studio.py caption output/proyek/liburan --masuk pop --animasi-kata kilat --keluar naik
+
+# Beberapa animasi bergantian (masuk,kata,keluar), paling banyak 5; "tidak" untuk mematikan
+python studio.py caption output/proyek/liburan --bergantian pop,naik,merapat geser,pudar,pudar
+```
+
+- Caption masuk: `ikut-kata`, `pudar`, `pop`, `pantul`, `membesar`, `geser`, `putar`, `ketik`.
+  Dengan `ketik`, hurufnya muncul satu per satu dan animasi kata tidak dipakai.
+- Tiap kata: `naik`, `tanpa` (seluruh caption tampil sekaligus), `pudar`, `membesar`, `redup`
+  (semua kata redup, lalu menyala saat diucapkan), `kilat`.
+- Caption keluar: `merapat`, `tanpa`, `pudar`, `naik`, `mengecil`.
+- `--jeda` mengatur jarak antar-caption, `--garis` tebal garis tepi hitam, dan `--warna-cahaya`
+  warna cahayanya.
+- Urutan animasi bergantian selalu sama setiap kali dirender. Di tiap klip, urutannya dimulai dari
+  animasi yang berbeda.
 - Caption mengikuti kata di video asli, jadi ikut sendiri saat klip dipotong atau dipindah. Klip
   yang dibisukan tidak diberi caption.
 - `--ukuran` dan `--tegak` dalam persen tinggi video, `--mendatar` dalam persen lebar video.

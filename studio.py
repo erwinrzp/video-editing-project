@@ -6,7 +6,7 @@ import argparse
 import signal
 import sys
 from collections.abc import Sequence
-from dataclasses import replace
+from dataclasses import asdict, replace
 from datetime import datetime
 from pathlib import Path
 
@@ -306,9 +306,27 @@ def run_caption(args: argparse.Namespace) -> None:
     style = captions.load_style(project.folder)
     changes: dict[str, object] = {
         name: getattr(args, name)
-        for name in ("kata", "ukuran", "mendatar", "tegak", "cahaya", "latar", "huruf")
+        for name in ("siap_pakai", "kata", "ukuran", "mendatar", "tegak", "cahaya", "latar",
+                     "huruf", "garis", "jeda")
         if getattr(args, name) is not None
     }
+    motion = {name: value for name, value in (
+        ("masuk", args.masuk), ("kata", args.animasi_kata), ("keluar", args.keluar),
+    ) if value is not None}
+    if motion:
+        # Gaya siap pakai diterapkan lebih dulu, lalu animasinya diubah sebagian.
+        current = captions.change_style(style, {"siap_pakai": args.siap_pakai}).gerak
+        changes["gerak"] = {**asdict(current), **motion}
+        changes["variasi"] = []  # satu animasi menggantikan yang bergantian
+    if args.bergantian is not None:
+        changes["variasi"] = [] if args.bergantian == ["tidak"] else [
+            _variant(value) for value in args.bergantian
+        ]
+    if args.warna_cahaya is not None:
+        changes["warna_cahaya"] = (
+            None if args.warna_cahaya == "otomatis"
+            else args.warna_cahaya.removeprefix("#").upper()
+        )
     for name in ("aktif", "tanda_baca"):
         if getattr(args, name) is not None:
             changes[name] = getattr(args, name) == "ya"
@@ -319,10 +337,17 @@ def run_caption(args: argparse.Namespace) -> None:
         font = None if args.font == "bawaan" else args.font
         changes["font"] = font and _file(project, font, captions.FONT_EXTENSIONS)
     if changes:
-        style = replace(style, **changes)
+        style = captions.change_style(style, changes)
         caption_ass.read_font(captions.font_file(project, style))
         captions.save_style(project.folder, style)
     show_captions(project, style)
+
+
+def _variant(value: str) -> dict[str, str]:
+    parts = value.split(",")
+    if len(parts) != 3:
+        raise ValidationError(f"Variasi tidak terbaca: {value} (contoh: pop,naik,merapat)")
+    return dict(zip(("masuk", "kata", "keluar"), parts))
 
 
 def show_captions(project: pj.Project, style: captions.CaptionStyle) -> None:
@@ -333,6 +358,11 @@ def show_captions(project: pj.Project, style: captions.CaptionStyle) -> None:
     print(f"Posisi  : mendatar {style.mendatar:g}%, tegak {style.tegak:g}%")
     print(f"Warna   : {style.warna}, penekanan {style.warna_tekan}, cahaya {style.cahaya:g}, "
           f"latar {style.latar:g}")
+    print(f"Tepi    : garis {style.garis:g}, warna cahaya {style.warna_cahaya or 'otomatis'}, "
+          f"jeda {style.jeda} ms")
+    for number, motion in enumerate(style.variasi or (style.gerak,), start=1):
+        name = f"Gerak {number} " if style.variasi else "Gerak   "
+        print(f"{name}: masuk {motion.masuk}, kata {motion.kata}, keluar {motion.keluar}")
     known = speech.load_speech(project.folder).sumber
     offset = 0
     for shot, frames_, found in zip(project.board.shots, project.board.frame_counts(),
@@ -529,6 +559,17 @@ def build_parser() -> argparse.ArgumentParser:
                       help="mulai caption baru di kata ini (default: awal kalimat)")
     text = add("caption", "tampilkan atau ubah caption beranimasi", run_caption)
     text.add_argument("--aktif", choices=("ya", "tidak"))
+    text.add_argument("--siap-pakai", choices=tuple(captions.PRESETS),
+                      help="terapkan satu gaya siap pakai")
+    text.add_argument("--masuk", choices=caption_ass.ENTRANCES, help="animasi masuk caption")
+    text.add_argument("--animasi-kata", choices=caption_ass.WORD_MOTIONS,
+                      help="animasi tiap kata; 'tanpa' menampilkan seluruh caption sekaligus")
+    text.add_argument("--keluar", choices=caption_ass.EXITS, help="animasi keluar caption")
+    text.add_argument("--bergantian", nargs="+", metavar="MASUK,KATA,KELUAR",
+                      help="sampai 5 variasi yang dipakai bergantian, atau 'tidak'")
+    text.add_argument("--jeda", type=int, help="jeda antar-caption, 0 sampai 300 milidetik")
+    text.add_argument("--garis", type=float, help="tebal garis tepi hitam, 0 sampai 100")
+    text.add_argument("--warna-cahaya", help="warna cahaya, atau 'otomatis'")
     text.add_argument("--kata", type=int, help="kata per caption, 1 sampai 6")
     text.add_argument("--ukuran", type=float, help="persen tinggi video, 2 sampai 12")
     text.add_argument("--mendatar", type=float, help="titik tengah tulisan, persen lebar video")

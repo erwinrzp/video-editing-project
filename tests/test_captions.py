@@ -661,7 +661,7 @@ class CaptionFrameTests(CaptionRenderCase):
         for shot, frame in (("shot-02", 3), ("shot-01", 3), ("shot-01", 5), ("shot-01", 24),
                             ("shot-01", 30)):
             with self.subTest(shot, frame=frame):
-                image = tl.render_caption_frame(
+                image = tl.render_caption_sample(
                     project, shot, (frame + 0.5) * 1001 / 30000, self.dir / "contoh.jpg")
                 number = frame + (first if shot == "shot-01" else 0)
                 raw = ("-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "gray", "-")
@@ -676,9 +676,251 @@ class CaptionFrameTests(CaptionRenderCase):
         for shot, time in (("shot-09", 0), ("shot-01", -1), ("shot-01", 99),
                            ("shot-01", float("nan"))):
             with self.subTest(shot, time=time), self.assertRaises(ValidationError):
-                tl.render_caption_frame(project, shot, time, self.dir / "x.jpg")
+                tl.render_caption_sample(project, shot, time, self.dir / "x.jpg")
         self.assertFalse((self.dir / "x.jpg").exists())
-        tl.render_caption_frame(project, "shot-01", 3, self.dir / "x.jpg")  # tepat di ujung
+        tl.render_caption_sample(project, "shot-01", 3, self.dir / "x.jpg")  # tepat di ujung
+
+
+class MotionTests(CaptionRenderCase):
+    """Tiap animasi diukur dari frame hasil rendernya, bukan dari isi file ASS."""
+
+    SIZE = (360, 640)
+    LOOK = {"ukuran": 5.6, "mendatar": 50, "tegak": 50, "warna": "FFFFFF", "warna_tekan": "FFFFFF",
+            "cahaya": 0, "latar": 0}
+    PIECES = (ca.Piece("satu", 0.2, False), ca.Piece("dua", 0.8, False))
+
+    def frames(self, motion, **look):
+        """Kecerahan tiap frame di 25 fps: caption 0,2 - 1,6 detik, kata kedua di 0,8."""
+        width, height = self.SIZE
+        script = ca.write_script([ca.Caption(self.PIECES, 1.6)], ca.Look(**{**self.LOOK, **look}),
+                                 ca.read_font(cp.FONT_FILE), width, height, [motion])
+        file = self.dir / "gerak.ass"
+        file.write_text(script, "utf-8")
+        raw = ffmpeg_raw(
+            "-f", "lavfi", "-i", f"color=black:s={width}x{height}:r=25:d=2", "-vf",
+            f"subtitles={file}:fontsdir={cp.FONT_FILE.parent}", "-f", "rawvideo",
+            "-pix_fmt", "gray", "-")
+        size = width * height
+        self.assertEqual(len(raw), 50 * size)
+        return [raw[at:at + size] for at in range(0, len(raw), size)]
+
+    def box(self, frame, level=60):
+        """Kotak tulisan yang terlihat: kiri, atas, kanan, bawah."""
+        width = self.SIZE[0]
+        spots = [(at % width, at // width) for at, value in enumerate(frame) if value > level]
+        xs, ys = [x for x, _ in spots], [y for _, y in spots]
+        return (min(xs), min(ys), max(xs) + 1, max(ys) + 1)
+
+    def check_whole(self, frames, whole_at=30):
+        """Aturan yang berlaku untuk semua animasi."""
+        light = [sum(frame) for frame in frames]
+        self.assertFalse(any(light[:5]), "muncul sebelum waktunya")
+        self.assertTrue(all(light[5:39]), "ada frame kosong di tengah caption")
+        self.assertFalse(any(light[40:]), "tertinggal setelah waktunya")
+        # Setelah semua kata muncul, bentuk akhirnya sama untuk semua animasi.
+        still = self.frames(ca.Motion("ikut-kata", "tanpa", "tanpa"))[20]
+        difference = max(abs(a - b) for a, b in zip(frames[whole_at], still))
+        self.assertLessEqual(difference, 3)
+        return light
+
+    def test_entrances(self):
+        size, slope = {}, {}
+        for name in ca.ENTRANCES:
+            with self.subTest(name):
+                frames = self.frames(ca.Motion(name, "naik", "tanpa"))
+                light = self.check_whole(frames)
+                self.assertLess(light[5], light[15] * 0.8)
+                size[name] = [self.box(frame, 20) for frame in frames[5:18]]
+                left, _, right, _ = self.box(frames[7])
+                parts = [bytes(value if start <= at % 360 < start + 8 else 0
+                               for at, value in enumerate(frames[7]))
+                         for start in (left, right - 8)]  # dasar huruf pertama dan terakhir
+                slope[name] = self.box(parts[0])[3] - self.box(parts[1])[3]
+        width = {name: [right - left for left, _, right, _ in boxes]
+                 for name, boxes in size.items()}
+        for name in ("pop", "pantul", "membesar"):
+            self.assertLess(width[name][0], width[name][-1] * 0.9, name)
+        for name in ("pop", "pantul"):  # melewati ukuran akhir, lalu kembali
+            self.assertGreater(max(width[name]), width[name][-1] + 1, name)
+        self.assertLessEqual(max(width["membesar"]), width["membesar"][-1] + 1)
+        self.assertLess(size["geser"][0][0], size["geser"][-1][0] - 10)
+        self.assertGreater(slope["putar"], 2)  # sisi kiri lebih rendah
+        self.assertLessEqual(abs(slope["pudar"]), 1)
+        self.assertLess(max(width["pudar"]) - min(width["pudar"][1:]), 4)
+        self.assertEqual(width["ketik"], sorted(width["ketik"]))
+        self.assertGreaterEqual(len(set(width["ketik"])), 4)  # satu huruf demi satu huruf
+
+    def test_word_motions(self):
+        first = {}
+        for name in ca.WORD_MOTIONS:
+            with self.subTest(name):
+                frames = self.frames(ca.Motion("ikut-kata", name, "tanpa"))
+                self.check_whole(frames)
+                first[name] = frames
+        right = {name: self.box(frames[15], 25)[2] for name, frames in first.items()}
+        whole = self.box(first["tanpa"][15], 25)[2]
+        for name, value in right.items():
+            if name in ("tanpa", "redup"):  # kata kedua sudah terlihat sebelum diucapkan
+                self.assertAlmostEqual(value, whole, delta=1, msg=name)
+            else:
+                self.assertLess(value, whole - 40, name)
+        word = first["redup"]
+        second = lambda frame: sum(  # noqa: E731
+            sum(frame[y * 360 + right["naik"] + 4:y * 360 + 360]) for y in range(640))
+        self.assertTrue(0.15 < second(word[15]) / second(word[30]) < 0.6)
+        self.assertGreater(self.box(first["naik"][5], 10)[1], self.box(first["naik"][15], 10)[1])
+        self.assertLess(self.box(first["membesar"][6])[2] - self.box(first["membesar"][6])[0],
+                        self.box(first["membesar"][15])[2] - self.box(first["membesar"][15])[0])
+        # Kilat menyala juga saat cahayanya dimatikan, lalu padam.
+        self.assertGreater(sum(first["kilat"][5]), 1.5 * sum(first["kilat"][15]))
+
+    def test_exits(self):
+        boxes = {}
+        for name in ca.EXITS:
+            with self.subTest(name):
+                frames = self.frames(ca.Motion("ikut-kata", "tanpa", name))
+                light = self.check_whole(frames)
+                boxes[name] = [self.box(frame, 20) for frame in (frames[30], frames[38])]
+                if name in ("pudar", "naik", "mengecil"):
+                    self.assertLess(light[39], light[30] * 0.5)
+                elif name == "tanpa":
+                    self.assertEqual(frames[39], frames[30])
+        width = {name: [b[2] - b[0] for b in pair] for name, pair in boxes.items()}
+        self.assertLess(width["merapat"][1], width["merapat"][0] - 4)
+        self.assertLess(width["mengecil"][1], width["mengecil"][0] - 10)
+        self.assertLess(boxes["naik"][1][1], boxes["naik"][0][1] - 3)
+        self.assertEqual(boxes["pudar"][1][1], boxes["pudar"][0][1])
+
+    def test_very_short_caption_never_disappears(self):
+        for masuk in ca.ENTRANCES:
+            for keluar in ca.EXITS:
+                script = ca.write_script(
+                    [ca.Caption((ca.Piece("ya", 0.2, False),), 0.4)], ca.Look(**self.LOOK),
+                    ca.read_font(cp.FONT_FILE), *self.SIZE, [ca.Motion(masuk, "naik", keluar)])
+                for line in script.splitlines():
+                    if line.startswith("Dialogue"):
+                        start, end = line.split(",")[1:3]
+                        self.assertLess(start, end)
+                        self.assertNotIn("(-", line)  # tidak ada waktu negatif
+
+    def test_outline_and_glow_color(self):
+        still = ca.Motion("ikut-kata", "tanpa", "tanpa")
+        plain = self.frames(still)[20]
+        script = lambda **look: ca.write_script(  # noqa: E731
+            [ca.Caption(self.PIECES, 1.6)], ca.Look(**{**self.LOOK, **look}),
+            ca.read_font(cp.FONT_FILE), *self.SIZE, [still])
+        self.assertIn("&HFFAA00&", script(cahaya=80, warna_cahaya="00AAFF"))
+        self.assertNotIn("&HFFAA00&", script(cahaya=80))
+        self.assertNotEqual(script(garis=60), script())
+        self.assertEqual(self.box(self.frames(still, garis=60)[20]), self.box(plain))
+
+
+class VariantTests(CaptionRenderCase):
+    run_cli = CommandLineTests.run_cli
+
+    def test_settings_from_previous_version(self):
+        project = self.captioned(*CaptionRenderTests.WORDS)
+        file = self.folder / cp.CAPTION_FILE
+        data = json.loads(file.read_text("utf-8"))
+        for name in ("jeda", "garis", "warna_cahaya", "gerak", "variasi"):
+            del data[name]
+        file.write_text(json.dumps(data), "utf-8")
+        self.assertEqual(cp.load_style(self.folder), replace(cp.CaptionStyle(), **{
+            name: getattr(cp.load_style(self.folder), name) for name in data if name != "versi"}))
+        self.assertEqual(cp.load_style(self.folder).gerak, ca.Motion())
+        self.assertTrue(tl.render_preview(project, self.log.append).is_file())
+        for change in ({"siap_pakai": "diam"}, {"gerak": {"masuk": "pop"}}, {"lain": 1}):
+            file.write_text(json.dumps({**data, **change}), "utf-8")
+            with self.subTest(change), self.assertRaises(ValidationError):
+                cp.load_style(self.folder)
+
+    def test_change_style(self):
+        style = cp.CaptionStyle(aktif=True, kata=3, tegak=60)
+        for name in cp.PRESETS:
+            changed = cp.change_style(style, {"siap_pakai": name})
+            self.assertEqual((changed.aktif, changed.mendatar, changed.tegak), (True, 50, 60))
+        self.assertEqual(cp.change_style(style, {"siap_pakai": "mesin-ketik"}).gerak.masuk, "ketik")
+        motion = {"masuk": "pop", "kata": "naik", "keluar": "naik"}
+        self.assertEqual(cp.change_style(style, {"variasi": [motion] * 5}).variasi,
+                         (ca.Motion("pop", "naik", "naik"),) * 5)
+        for bad in (
+            {"siap_pakai": "x"}, {"siap_pakai": []}, {"gerak": None}, {"gerak": "pop"},
+            {"gerak": {**motion, "masuk": "x"}}, {"gerak": {**motion, "kata": []}},
+            {"gerak": {"masuk": "pop"}}, {"gerak": {**motion, "lain": 1}},
+            {"variasi": [motion] * 6}, {"variasi": motion}, {"variasi": ["pop"]},
+            {"variasi": None}, {"jeda": 301}, {"jeda": -1}, {"jeda": 1.5}, {"jeda": True},
+            {"garis": 101}, {"garis": "1"}, {"garis": float("nan")}, {"warna_cahaya": "merah"},
+            {"warna_cahaya": 1}, {"lain": 1},
+        ):
+            with self.subTest(bad), self.assertRaises(ValidationError):
+                cp.change_style(style, bad)
+
+    def test_gap_between_captions(self):
+        words = [word("satu", 0, 1), word("dua", 1, 2)]
+        for gap in (0, 80, 300):
+            style = cp.CaptionStyle(aktif=True, kata=1, jeda=gap)
+            first, second = cp.split_words(words, 0, 3, style)
+            self.assertAlmostEqual(second.mulai - first.selesai, gap / 1000)
+
+    def test_rotation_is_fixed_and_moves_with_each_clip(self):
+        names = ("pop", "geser", "putar")
+        motions = [ca.Motion(name, "naik", "tanpa") for name in names]
+        captions = [ca.Caption((ca.Piece(f"kata{n}", n, False),), n + 0.9) for n in range(4)]
+        font, look = ca.read_font(cp.FONT_FILE), ca.Look(**MotionTests.LOOK)
+        script = lambda motions, first=0: [  # noqa: E731
+            line for line in ca.write_script(captions, look, font, 360, 640, motions, first)
+            .splitlines() if line.startswith("Dialogue")]
+        alone = [script([motion]) for motion in motions]
+        self.assertEqual(len({tuple(lines) for lines in alone}), 3)
+        for first in (0, 1, 5):
+            mixed = script(motions, first)
+            self.assertEqual(mixed, script(motions, first))
+            self.assertEqual(mixed, [alone[(first + n) % 3][n] for n in range(4)])
+
+    def test_sample_video(self):
+        project = self.captioned(*CaptionRenderTests.WORDS)
+        for start, end, frames in ((0, 1, 30), (0.5, 2, 45), (2.5, 6, 15)):
+            with self.subTest(start):
+                file = tl.render_caption_sample(project, "shot-01", start, self.dir / "c.mp4", end)
+                raw = ffmpeg_raw("-i", file, "-f", "rawvideo", "-pix_fmt", "gray", "-")
+                image = tl.render_caption_sample(project, "shot-01", start, self.dir / "c.jpg")
+                one = ffmpeg_raw("-i", image, "-f", "rawvideo", "-pix_fmt", "gray", "-")
+                self.assertEqual(len(raw), frames * len(one))
+                self.assertLess(sum(abs(a - b) for a, b in zip(raw, one)) / len(one), 2)
+        before = (self.dir / "c.mp4").read_bytes()
+        for start, end in ((1, 1), (1, 0.5), (0, 6.5), (0, float("nan")), (0, float("inf"))):
+            with self.subTest(end=end), self.assertRaises(ValidationError):
+                tl.render_caption_sample(project, "shot-01", start, self.dir / "c.mp4", end)
+        self.assertEqual((self.dir / "c.mp4").read_bytes(), before)
+
+    def test_commands(self):
+        self.captioned(*CaptionRenderTests.WORDS)
+        file = self.folder / cp.CAPTION_FILE
+
+        def run(*args):
+            return self.run_cli("caption", str(self.folder), *args)
+
+        self.assertEqual(run("--siap-pakai", "redup-menyala", "--keluar", "naik")[0], 0)
+        self.assertEqual(cp.load_style(self.folder).gerak, ca.Motion("ikut-kata", "redup", "naik"))
+        code, output = run("--bergantian", "pop,naik,merapat", "geser,kilat,naik",
+                           "--jeda", "120", "--garis", "40", "--warna-cahaya", "#00aaff")[:2]
+        self.assertEqual(code, 0)
+        self.assertIn("masuk geser, kata kilat, keluar naik", output)
+        style = cp.load_style(self.folder)
+        self.assertEqual((len(style.variasi), style.jeda, style.garis, style.warna_cahaya),
+                         (2, 120, 40, "00AAFF"))
+        before = file.read_bytes()
+        for bad in (("--bergantian", "pop,naik"), ("--bergantian", "pop,x,naik"),
+                    ("--bergantian", *["pop,naik,naik"] * 6), ("--jeda", "400"),
+                    ("--warna-cahaya", "biru")):
+            with self.subTest(bad):
+                self.assertEqual(run(*bad)[0], 1)
+                self.assertEqual(file.read_bytes(), before)
+        run("--masuk", "putar", "--warna-cahaya", "otomatis")
+        style = cp.load_style(self.folder)
+        self.assertEqual((style.variasi, style.gerak.masuk, style.warna_cahaya),
+                         ((), "putar", None))
+        self.assertEqual(run("--bergantian", "tidak")[0], 0)
 
 
 class CaptionWebTests(CaptionRenderCase):
@@ -799,6 +1041,40 @@ class CaptionWebTests(CaptionRenderCase):
             with self.subTest(query):
                 self.assertEqual(self.ask("GET", f"/caption.jpg?{query}")[0].status, 404)
         self.assertEqual(self.ask("GET", "/caption.jpg?klip=shot-01&waktu=0", Cookie=None)[0].status, 403)
+
+    def test_motions_and_undo(self):
+        state = self.state()["caption"]
+        self.assertEqual(state["siap_pakai"], list(cp.PRESETS))
+        self.assertEqual(state["pilihan_gerak"]["keluar"], list(ca.EXITS))
+        first = (self.folder / cp.CAPTION_FILE).read_bytes()
+        motion = {"masuk": "pop", "kata": "kilat", "keluar": "naik"}
+        self.caption("gaya", siap_pakai="diam")
+        style = self.caption("gaya", gerak=motion, variasi=[motion, motion])["caption"]["gaya"]
+        self.assertEqual((style["gerak"], style["variasi"]), (motion, [motion, motion]))
+        self.edit("urungkan")
+        self.edit("urungkan")
+        self.assertEqual((self.folder / cp.CAPTION_FILE).read_bytes(), first)
+        for bad in ({"gerak": {"masuk": "pop"}}, {"variasi": [motion] * 6}, {"siap_pakai": "x"}):
+            self.caption("gaya", 400, **bad)
+        self.assertEqual((self.folder / cp.CAPTION_FILE).read_bytes(), first)
+
+    def test_moving_sample(self):
+        path = "/caption.mp4?klip=shot-01&mulai=0&selesai=1"
+        with mock.patch.object(tl, "render_caption_sample", wraps=tl.render_caption_sample) as made:
+            response, body = self.ask("GET", path)
+            self.assertEqual((response.status, response.headers["Content-Type"]),
+                             (200, "video/mp4"))
+            self.assertEqual(self.ask("GET", path, Range="bytes=0-9")[1], body[:10])
+            self.assertEqual(made.call_count, 1)  # disimpan, bukan dibuat ulang
+            self.caption("gaya", siap_pakai="diam")
+            self.assertNotEqual(self.ask("GET", path)[1], body)
+            self.assertEqual(made.call_count, 2)
+        for bad in ("", "?klip=shot-01", "?klip=x&mulai=0&selesai=1",
+                    "?klip=shot-01&mulai=0&selesai=nan", "?klip=shot-01&mulai=0&selesai=60"):
+            with self.subTest(bad):
+                self.assertEqual(self.ask("GET", "/caption.mp4" + bad)[0].status, 404)
+        self.cookie = ""
+        self.assertEqual(self.ask("GET", path)[0].status, 403)
 
     def test_preview_knows_about_captions(self):
         self.assertTrue(self.finish("preview")["pratinjau"]["cocok"])

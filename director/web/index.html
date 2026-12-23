@@ -98,9 +98,41 @@
           <p id="petunjuk-kata" class="hint">Pilih kata untuk memperbaiki atau menekankannya. Kata bergaris
             putus-putus kurang yakin, jadi sebaiknya diperiksa.</p>
           <ol id="daftar-caption" tabindex="-1"></ol>
+          <h3>Gaya siap pakai</h3>
+          <div id="siap-pakai" class="row"></div>
+          <h3>Animasi</h3>
+          <p class="hint">Tambahkan variasi agar caption bergantian memakai animasi yang berbeda.</p>
+          <ol id="gerak"></ol>
+          <div class="row"><button id="tambah-variasi" type="button">Tambah variasi</button></div>
+          <h3>Tampilan caption</h3>
+          <div id="gaya-caption">
+            <label>Kata per caption <input id="caption-kata" type="number" min="1" max="6" step="1"></label>
+            <label>Huruf <select id="caption-huruf"></select></label>
+            <label>Warna <input id="caption-warna" type="color"></label>
+            <label>Warna penekanan <input id="caption-warna_tekan" type="color"></label>
+            <label><span>Ukuran: <output id="nilai-ukuran"></output></span>
+              <input id="caption-ukuran" type="range" min="2" max="12" step="0.1"></label>
+            <label><span>Posisi tegak: <output id="nilai-tegak"></output></span>
+              <input id="caption-tegak" type="range" min="8" max="92" step="1"></label>
+            <label><span>Posisi mendatar: <output id="nilai-mendatar"></output></span>
+              <input id="caption-mendatar" type="range" min="25" max="75" step="1"></label>
+            <label><span>Cahaya: <output id="nilai-cahaya"></output></span>
+              <input id="caption-cahaya" type="range" min="0" max="100" step="5"></label>
+            <label><span>Latar gelap: <output id="nilai-latar"></output></span>
+              <input id="caption-latar" type="range" min="0" max="100" step="5"></label>
+            <label><span>Garis tepi: <output id="nilai-garis"></output></span>
+              <input id="caption-garis" type="range" min="0" max="100" step="5"></label>
+            <label><span>Jeda antar-caption: <output id="nilai-jeda"></output></span>
+              <input id="caption-jeda" type="range" min="0" max="300" step="10"></label>
+            <label>Warna cahaya <input id="warna-cahaya" type="color"></label>
+            <label class="check"><input id="cahaya-otomatis" type="checkbox"> Cahaya mengikuti warna kata</label>
+            <label class="check"><input id="caption-tanda_baca" type="checkbox"> Tampilkan tanda baca</label>
+          </div>
+          <p id="font-caption" class="hint"></p>
         </div>
         <div id="caption-panel">
-          <figure><img id="gambar-caption" alt="Contoh tampilan caption"><figcaption id="ket-gambar"></figcaption></figure>
+          <figure><img id="gambar-caption" alt="Contoh tampilan caption"><video id="video-caption" loop muted autoplay playsinline hidden></video><figcaption id="ket-gambar"></figcaption></figure>
+          <div class="row"><button id="putar-contoh" type="button" aria-pressed="false">Putar contoh gerakan</button></div>
           <div id="edit-kata" hidden>
             <h3 id="judul-kata"></h3>
             <label>Teks (boleh lebih dari satu kata) <input id="kata-teks" type="text" maxlength="200" autocomplete="off"></label>
@@ -117,25 +149,6 @@
           </div>
         </div>
       </div>
-      <h3>Tampilan caption</h3>
-      <div id="gaya-caption">
-        <label>Kata per caption <input id="caption-kata" type="number" min="1" max="6" step="1"></label>
-        <label>Huruf <select id="caption-huruf"></select></label>
-        <label>Warna <input id="caption-warna" type="color"></label>
-        <label>Warna penekanan <input id="caption-warna_tekan" type="color"></label>
-        <label><span>Ukuran: <output id="nilai-ukuran"></output></span>
-          <input id="caption-ukuran" type="range" min="2" max="12" step="0.1"></label>
-        <label><span>Posisi tegak: <output id="nilai-tegak"></output></span>
-          <input id="caption-tegak" type="range" min="8" max="92" step="1"></label>
-        <label><span>Posisi mendatar: <output id="nilai-mendatar"></output></span>
-          <input id="caption-mendatar" type="range" min="25" max="75" step="1"></label>
-        <label><span>Cahaya: <output id="nilai-cahaya"></output></span>
-          <input id="caption-cahaya" type="range" min="0" max="100" step="5"></label>
-        <label><span>Latar gelap: <output id="nilai-latar"></output></span>
-          <input id="caption-latar" type="range" min="0" max="100" step="5"></label>
-        <label class="check"><input id="caption-tanda_baca" type="checkbox"> Tampilkan tanda baca</label>
-      </div>
-      <p id="font-caption" class="hint"></p>
     </div>
   </section>
 

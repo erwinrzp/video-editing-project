@@ -34,7 +34,7 @@ from urllib.parse import parse_qs, urlsplit
 from editor.color import PRESETS
 from editor.errors import EditorError, ValidationError
 
-from .. import analysis, captions, speech, story, timeline
+from .. import analysis, caption_ass, captions, speech, story, timeline
 from .. import project as pj
 from .. import storyboard as sb
 from ..ai import manual
@@ -167,11 +167,15 @@ class Review:
         self._job: Job | None = None
         self._preview_of: str | None = None  # isi storyboard pada pratinjau sesi ini
         self._frames: OrderedDict[tuple, bytes] = OrderedDict()
+        self._sample_folder = tempfile.TemporaryDirectory()
+        self._sample: tuple | None = None  # contoh bergerak yang terakhir dibuat
+        self._sample_lock = threading.Lock()
         self._frame_slots = threading.BoundedSemaphore(2)
 
     def close(self) -> None:
         if self._job is not None:
             self._job.stop()
+        self._sample_folder.cleanup()
 
     # Keadaan untuk halaman
 
@@ -222,7 +226,11 @@ class Review:
         font = look.pop("font")
         state = {
             "gaya": look, "font": Path(font).name if font else "Inter Bold",
-            "huruf": list(captions.LETTERS), "klip": [], "kesalahan": None,
+            "huruf": list(captions.LETTERS), "siap_pakai": list(captions.PRESETS),
+            "pilihan_gerak": {"masuk": list(caption_ass.ENTRANCES),
+                              "kata": list(caption_ass.WORD_MOTIONS),
+                              "keluar": list(caption_ass.EXITS)},
+            "variasi_terbanyak": captions.MAX_VARIANTS, "klip": [], "kesalahan": None,
             "belum": [key for key in board.sumber if key not in book.sumber],
         }
         try:
@@ -502,9 +510,21 @@ class Review:
     def caption_frame(self, shot_id: str, time: float) -> bytes:
         """Gambar JPEG satu klip beserta captionnya, sama seperti di pratinjau."""
         with self._frame_slots, tempfile.TemporaryDirectory() as folder:
-            return timeline.render_caption_frame(
+            return timeline.render_caption_sample(
                 pj.open_project(self.folder), shot_id, time, Path(folder, "caption.jpg")
             ).read_bytes()
+
+    def caption_video(self, shot_id: str, start: float, end: float) -> Path:
+        """Contoh bergerak. Browser meminta file yang sama berkali-kali, jadi disimpan."""
+        project = pj.open_project(self.folder)
+        key = (_version(project), shot_id, start, end)
+        file = Path(self._sample_folder.name, "contoh.mp4")
+        with self._sample_lock:
+            if self._sample != key:
+                self._sample = None
+                timeline.render_caption_sample(project, shot_id, start, file, end)
+                self._sample = key
+        return file
 
 
 def _apply_caption(project: pj.Project, action: object, data: object) -> None:
@@ -513,9 +533,9 @@ def _apply_caption(project: pj.Project, action: object, data: object) -> None:
     if action == "gaya":
         style = captions.load_style(project.folder)
         # Font dipilih lewat terminal, sama seperti musik dan file pendukung lain.
-        if unknown := data.keys() - (asdict(style).keys() - {"font"}):
-            raise ValidationError(f"Tidak bisa diubah: {', '.join(sorted(unknown))}")
-        changed = replace(style, **data)
+        if "font" in data:
+            raise ValidationError("Tidak bisa diubah: font")
+        changed = captions.change_style(style, data)
         if changed != style:
             captions.save_style(project.folder, changed)
     elif action == "kata":
@@ -673,6 +693,8 @@ class _Handler(BaseHTTPRequestHandler):
             self._send_frame(query, review.frame, "sumber")
         elif url.path == "/caption.jpg":
             self._send_frame(query, review.caption_frame, "klip")
+        elif url.path == "/caption.mp4":
+            self._send_sample(query)
         elif match := _SHEET.fullmatch(url.path):
             self._send_sheet(match[1])
         elif url.path in ("/pratinjau.mp4", "/hasil.mp4"):
@@ -785,6 +807,15 @@ class _Handler(BaseHTTPRequestHandler):
             self._error(HTTPStatus.NOT_FOUND, "Gambar tidak ditemukan.")
             return
         self._send(HTTPStatus.OK, image, "image/jpeg", {"Cache-Control": "private, max-age=3600"})
+
+    def _send_sample(self, query: dict[str, list[str]]) -> None:
+        try:
+            start, end = (float(query.get(name, [""])[0]) for name in ("mulai", "selesai"))
+            file = self.server.review.caption_video(query.get("klip", [""])[0], start, end)
+        except (ValueError, EditorError):
+            self._error(HTTPStatus.NOT_FOUND, "Contoh tidak bisa dibuat.")
+            return
+        self._send_video(file)
 
     def _send_video(self, file: Path) -> None:
         """Kirim file video, sebagian bila diminta, agar bisa digeser di pemutar."""

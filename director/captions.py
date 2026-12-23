@@ -11,9 +11,10 @@ import hashlib
 import json
 import math
 import re
-from collections.abc import Sequence
-from dataclasses import asdict, dataclass, fields
+from collections.abc import Mapping, Sequence
+from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
+from typing import Any
 
 from editor.errors import EditorError, ValidationError
 from editor.validation import check_input_file
@@ -28,10 +29,33 @@ FONT_FILE = Path(__file__).resolve().parents[1] / "fonts" / "Inter-Bold.ttf"
 FONT_EXTENSIONS = (".ttf", ".otf")
 LETTERS = ("asli", "kapital", "kecil")
 
+MAX_VARIANTS = 5  # animasi bergantian
+
+# Gaya siap pakai. Ukuran, posisi, huruf, dan font milik pengguna tidak ikut diubah.
+_PLAIN: dict[str, Any] = {
+    "warna": "FFFFFF", "warna_tekan": "FFA767", "warna_cahaya": None, "garis": 0.0,
+    "jeda": 80, "variasi": (),
+}
+PRESETS: dict[str, dict[str, Any]] = {
+    "cahaya": {**_PLAIN, "kata": 2, "cahaya": 100.0, "latar": 100.0, "gerak": ca.Motion()},
+    "redup-menyala": {
+        **_PLAIN, "kata": 4, "warna_tekan": "FFD117", "cahaya": 60.0, "latar": 100.0,
+        "gerak": ca.Motion("ikut-kata", "redup", "pudar"),
+    },
+    "mesin-ketik": {
+        **_PLAIN, "kata": 3, "cahaya": 60.0, "latar": 100.0,
+        "gerak": ca.Motion("ketik", "naik", "tanpa"),
+    },
+    "diam": {
+        **_PLAIN, "kata": 3, "cahaya": 0.0, "latar": 0.0, "garis": 60.0,
+        "gerak": ca.Motion("ikut-kata", "tanpa", "tanpa"),
+    },
+}
+
 _VERSION = 1
+_ADDED = ("jeda", "garis", "warna_cahaya", "gerak", "variasi")  # tidak ada di file lama
 _PAUSE = 0.3  # jeda bicara yang selalu memulai caption baru
 _HOLD = 0.5  # lama caption bertahan setelah kata terakhir bila tidak ada lanjutannya
-_BLINK = 0.08  # layar kosong di antara dua caption
 _SHORTEST = 0.4  # kata yang sangat cepat digabung agar caption tidak hanya berkedip
 _EXTRA = 2  # kata tambahan terbanyak karena penggabungan itu
 _MIN_VISIBLE = 0.1
@@ -54,6 +78,11 @@ class CaptionStyle:
     huruf: str = "asli"
     tanda_baca: bool = False
     font: str | None = None  # lokasi dihitung dari folder proyek; None: Inter Bold
+    jeda: int = 80  # milidetik kosong di antara dua caption
+    garis: float = 0.0
+    warna_cahaya: str | None = None  # None: mengikuti warna kata
+    gerak: ca.Motion = ca.Motion()
+    variasi: tuple[ca.Motion, ...] = ()  # bila diisi, dipakai bergantian menggantikan gerak
 
     def __post_init__(self) -> None:
         sb._check_bool("Aktif", self.aktif)
@@ -66,9 +95,45 @@ class CaptionStyle:
         sb._check_number("Latar", self.latar, 0, 100)
         sb._check_choice("Huruf", self.huruf, LETTERS)
         sb._check_optional_text("File font", self.font)
-        for value in (self.warna, self.warna_tekan):
+        sb._check_whole("Jeda antar-caption (milidetik)", self.jeda, 0, 300)
+        sb._check_number("Garis tepi", self.garis, 0, 100)
+        if len(self.variasi) > MAX_VARIANTS:
+            raise ValidationError(f"Animasi bergantian paling banyak {MAX_VARIANTS} variasi.")
+        for motion in (self.gerak, *self.variasi):
+            sb._check_choice("Animasi masuk", motion.masuk, ca.ENTRANCES)
+            sb._check_choice("Animasi kata", motion.kata, ca.WORD_MOTIONS)
+            sb._check_choice("Animasi keluar", motion.keluar, ca.EXITS)
+        for value in (self.warna, self.warna_tekan, self.warna_cahaya or "FFFFFF"):
             if not isinstance(value, str) or not re.fullmatch(r"[0-9A-F]{6}", value):
                 raise ValidationError(f"Warna tidak sah: {value} (contoh: FFA767)")
+
+
+def change_style(style: CaptionStyle, changes: Mapping[str, Any]) -> CaptionStyle:
+    """Ubah pengaturan dari nilai mentah (JSON atau terminal).
+
+    siap_pakai menerapkan satu gaya dari PRESETS sebelum perubahan lainnya.
+    """
+    changes = dict(changes)
+    name = changes.pop("siap_pakai", None)
+    if name is not None:
+        sb._check_choice("Gaya siap pakai", name, tuple(PRESETS))
+        style = replace(style, **PRESETS[name])
+    if unknown := changes.keys() - {item.name for item in fields(CaptionStyle)}:
+        raise ValidationError(f"Tidak bisa diubah: {', '.join(sorted(map(str, unknown)))}")
+    if "gerak" in changes:
+        changes["gerak"] = _motion(changes["gerak"])
+    if "variasi" in changes:
+        if not isinstance(changes["variasi"], list):
+            raise ValidationError("Animasi bergantian harus berupa daftar.")
+        changes["variasi"] = tuple(map(_motion, changes["variasi"]))
+    return replace(style, **changes)
+
+
+def _motion(value: object) -> ca.Motion:
+    if not isinstance(value, dict):
+        raise ValidationError("Animasi harus berisi masuk, kata, dan keluar.")
+    sb._check_keys("animasi", value, {item.name for item in fields(ca.Motion)})
+    return ca.Motion(**value)
 
 
 def load_style(folder: Path) -> CaptionStyle:
@@ -83,8 +148,10 @@ def load_style(folder: Path) -> CaptionStyle:
         raise ValidationError(f"File pengaturan caption rusak dan tidak diubah: {file}") from None
     if not isinstance(data, dict) or data.pop("versi", None) != _VERSION:
         raise ValidationError(f"{file} rusak atau dibuat oleh versi aplikasi yang berbeda.")
-    sb._check_keys("caption", data, {item.name for item in fields(CaptionStyle)})
-    return CaptionStyle(**data)
+    # Pengaturan yang belum ada di file dari versi sebelumnya memakai nilai bawaan.
+    known = {item.name for item in fields(CaptionStyle)}
+    sb._check_keys("caption", {**{name: None for name in _ADDED}, **data}, known)
+    return change_style(CaptionStyle(), data)
 
 
 def save_style(folder: Path, style: CaptionStyle) -> None:
@@ -134,7 +201,8 @@ def split_words(
         end = min(spoken + _HOLD, length)
         if index + 1 < len(ready):
             following = ready[index + 1][0][0].mulai
-            end = min(end, max(following - _BLINK, min(pieces[-1].mulai + _MIN_VISIBLE, following)))
+            visible = min(pieces[-1].mulai + _MIN_VISIBLE, following)
+            end = min(end, max(following - style.jeda / 1000, visible))
         captions.append(ca.Caption(pieces, end))
     return tuple(item for item in captions if item.selesai - item.kata[-1].mulai >= 0.02)
 
@@ -212,12 +280,16 @@ def make_scripts(project: pj.Project) -> tuple[list[str | None], Path | None]:
         raise ValidationError(f"Font {file.name} tidak punya huruf: {missing[:20]}\n"
                               "Perbaiki katanya dengan perintah word, atau pakai font lain.")
     look = ca.Look(style.ukuran, style.mendatar, style.tegak, style.warna, style.warna_tekan,
-                   style.cahaya, style.latar)
+                   style.cahaya, style.latar, style.garis, style.warna_cahaya)
+    motions = style.variasi or (style.gerak,)
     settings = project.board.pengaturan
     return [
-        ca.write_script(captions, look, font, settings.lebar, settings.tinggi)
+        # Urutan variasi dihitung dari nomor klip, bukan dari klip lain, agar mengubah
+        # satu klip tidak membuat semua klip dirender ulang.
+        ca.write_script(captions, look, font, settings.lebar, settings.tinggi, motions,
+                        int(re.sub(r"[^0-9]", "", shot.id) or 0) - 1)
         if captions else None
-        for captions in shots
+        for shot, captions in zip(project.board.shots, shots)
     ], file
 
 

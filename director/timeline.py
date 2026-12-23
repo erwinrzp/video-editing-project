@@ -34,6 +34,7 @@ from . import project as pj
 from . import storyboard as sb
 
 PREVIEW_FILE = "pratinjau.mp4"
+MAX_SAMPLE = 6  # detik, contoh caption bergerak
 PREVIEW_SHORT_SIDE = 540
 MAX_AUDIO_DRIFT = 0.05  # detik
 MAX_AUDIO_GAP = 0.01
@@ -134,14 +135,17 @@ def render_preview(project: pj.Project, report: Report = print) -> Path:
     """Render cepat resolusi 540p. Tidak pernah dipakai untuk hasil akhir."""
     check_project(project)
     return _render(
-        replace(project, board=_small_board(project.board)), project.folder / PREVIEW_FILE, _PREVIEW_CODEC_ARGS, report
+        replace(project, board=_small_board(project.board)), project.folder / PREVIEW_FILE,
+        _PREVIEW_CODEC_ARGS, report,
     )
 
 
-def render_caption_frame(project: pj.Project, shot_id: str, time: float, output: Path) -> Path:
-    """Satu gambar 540p dari sebuah klip beserta captionnya, untuk menilai tampilan.
+def render_caption_sample(
+    project: pj.Project, shot_id: str, time: float, output: Path, end: float | None = None
+) -> Path:
+    """Contoh caption 540p dari sebuah klip: satu gambar, atau video bisu sampai end.
 
-    time dihitung dari awal klip. Fade tidak ikut, agar tulisannya selalu terlihat.
+    Waktu dihitung dari awal klip. Fade tidak ikut, agar tulisannya selalu terlihat.
     """
     board = _small_board(project.board)
     counts, rate = board.frame_counts(), board.pengaturan.frame_rate
@@ -149,10 +153,15 @@ def render_caption_frame(project: pj.Project, shot_id: str, time: float, output:
     if not math.isfinite(time) or not 0 <= time * rate <= counts[index]:
         raise ValidationError(f"Waktu {time} di luar klip {shot_id}.")
     shot, number = board.shots[index], min(int(time * rate), counts[index] - 1)
+    frames = 1
+    if end is not None:
+        if not time < end <= time + MAX_SAMPLE:
+            raise ValidationError(f"Contoh paling lama {MAX_SAMPLE} detik.")
+        frames = max(min(round(end * rate), counts[index]) - number, 1)
     alone = replace(project, board=replace(board, shots=(shot,)))
     job = _jobs(alone)[0]
     assets = pj.assets_of(project)
-    source, cut, lead = _clip_input(job, float(shot.mulai + number / rate), 1)
+    source, cut, lead = _clip_input(job, float(shot.mulai + number / rate), float(frames / rate) + 1)
     # Klip dibaca mulai dari gambar yang diminta; waktu captionnya lalu disesuaikan.
     plain = replace(job, caption=None, fade_in=0, fade_out=0, offset=sum(counts[:index]) + number)
     filters = _picture_filters(board.pengaturan, plain, assets)
@@ -161,11 +170,13 @@ def render_caption_frame(project: pj.Project, shot_id: str, time: float, output:
         _copy_assets(assets, workspace)
         if job.caption is not None:
             _copy_caption(job, workspace)
-            filters += f",setpts=N+{number},{_BURN_CAPTION}"
+            filters += f",setpts=N+{number},{_BURN_CAPTION},setpts=N"
         return ffmpeg.render([
             *source, "-filter_complex",
             f"[0:{job.info.index}]trim=start={cut - lead:.6f},setpts=PTS-{cut:.6f}/TB,{filters}",
-            "-frames:v", "1", "-update", "1", "-q:v", "3",
+            "-frames:v", str(frames),
+            *(("-update", "1", "-q:v", "3") if end is None else
+              ("-an", *_PREVIEW_CODEC_ARGS, "-movflags", "+faststart")),
         ], output, cwd=workspace)
 
 

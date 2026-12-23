@@ -340,8 +340,10 @@ function drawSettings() {
 }
 
 const CAPTION_STYLE = ["kata", "huruf", "warna", "warna_tekan", "ukuran", "tegak", "mendatar",
-  "cahaya", "latar", "tanda_baca", "aktif"];
-const UNITS = { ukuran: "% tinggi", tegak: "% dari atas", mendatar: "% dari kiri", cahaya: "", latar: "" };
+  "cahaya", "latar", "garis", "jeda", "tanda_baca", "aktif"];
+const UNITS = { ukuran: "% tinggi", tegak: "% dari atas", mendatar: "% dari kiri", cahaya: "", latar: "",
+  garis: "", jeda: " ms" };
+let isMoving = false; // contoh caption berupa video, bukan gambar
 
 function drawCaption() {
   const caption = state.caption;
@@ -358,6 +360,10 @@ function drawCaption() {
     else fill(field.id, field.type === "color" ? `#${value.toLowerCase()}` : value);
     if (name in UNITS) $(`nilai-${name}`).textContent = field.value + UNITS[name];
   }
+  $("cahaya-otomatis").checked = caption.gaya.warna_cahaya === null;
+  $("warna-cahaya").disabled = caption.gaya.warna_cahaya === null;
+  fill("warna-cahaya", `#${(caption.gaya.warna_cahaya || caption.gaya.warna).toLowerCase()}`);
+  drawMotions(caption);
   $("font-caption").textContent =
     `Font: ${caption.font}. Font lain dipilih lewat perintah caption --font di terminal.`;
   $("transkripsi").hidden = !caption.belum.length;
@@ -367,6 +373,44 @@ function drawCaption() {
   drawWords(caption);
   drawWordEditor(found);
   drawCaptionImage(caption, found);
+}
+
+const motions = () => {
+  const { gerak, variasi } = state.caption.gaya;
+  return variasi.length ? variasi : [gerak];
+};
+// Satu animasi berlaku untuk semua caption; lebih dari satu dipakai bergantian.
+const saveMotions = (list) => tellCaption("gaya",
+  { gerak: list[0], variasi: list.length > 1 ? list : [] });
+
+function drawMotions(caption) {
+  const list = motions();
+  $("tambah-variasi").disabled = list.length >= caption.variasi_terbanyak;
+  if (isSame("gerak", list)) return;
+  if (!$("siap-pakai").children.length) {
+    $("siap-pakai").append(...caption.siap_pakai.map((name) => {
+      const label = name.replace("-", " ");
+      const button = make("button", { type: "button", textContent: label[0].toUpperCase() + label.slice(1) });
+      button.addEventListener("click", () => tellCaption("gaya", { siap_pakai: name }));
+      return button;
+    }));
+  }
+  const focused = $("gerak").contains(document.activeElement) && document.activeElement.id;
+  $("gerak").replaceChildren(...list.map((motion, index) => {
+    const selects = [["masuk", "Caption masuk"], ["kata", "Kata"], ["keluar", "Caption keluar"]].map(([part, label]) => {
+      const select = make("select", { id: `gerak-${index}-${part}` },
+        ...caption.pilihan_gerak[part].map((name) => make("option", { value: name, textContent: name.replace("-", " ") })));
+      select.value = motion[part];
+      select.addEventListener("change", () => saveMotions(
+        motions().map((old, at) => (at === index ? { ...old, [part]: select.value } : old))));
+      return make("label", {}, list.length > 1 ? `${index + 1}. ${label}` : label, select);
+    });
+    const remove = make("button", { type: "button", textContent: "Hapus", hidden: list.length === 1,
+      ariaLabel: `Hapus variasi ${index + 1}` });
+    remove.addEventListener("click", () => saveMotions(motions().filter((_, at) => at !== index)));
+    return make("li", {}, ...selects, remove);
+  }));
+  if (focused && $(focused)) $(focused).focus();
 }
 
 // Caption dan kata yang sedang dipilih, atau null bila sudah tidak ada.
@@ -436,11 +480,27 @@ function drawCaptionImage(caption, found) {
   image.parentElement.hidden = !clip || Boolean(caption.kesalahan);
   if (image.parentElement.hidden) return;
   const item = found ? found.caption : clip.caption[0];
+  const video = $("video-caption");
+  video.hidden = !isMoving;
+  image.hidden = isMoving;
+  $("putar-contoh").setAttribute("aria-pressed", String(isMoving));
+  $("putar-contoh").textContent = isMoving ? "Kembali ke gambar" : "Putar contoh gerakan";
   $("ket-gambar").textContent = caption.gaya.aktif
     ? `Tampilan di video, detik ${seconds(clip.awal + item.lihat)}`
     : "Caption belum dinyalakan, jadi tidak terlihat di video.";
   const shot = state.shots.find((one) => one.id === clip.id);
-  if (isSame("gambar-caption", caption.gaya, caption.font, item, shot, state.pengaturan)) return;
+  if (isSame("gambar-caption", caption.gaya, caption.font, item, shot, state.pengaturan, isMoving)) return;
+  if (isMoving) {
+    // Sampai caption berikutnya, agar pergantiannya ikut terlihat.
+    const next = clip.caption[clip.caption.indexOf(item) + 1] || item;
+    const from = Math.max(item.mulai - 0.3, 0);
+    const to = Math.min(next.selesai + 0.3, from + 6, shot.selesai - shot.mulai);
+    video.src = `/caption.mp4?klip=${encodeURIComponent(clip.id)}&mulai=${from.toFixed(3)}` +
+      `&selesai=${to.toFixed(3)}&v=${state.versi}`;
+    return;
+  }
+  video.removeAttribute("src");
+  video.load();
   setImage(image, `/caption.jpg?klip=${encodeURIComponent(clip.id)}&waktu=${item.lihat.toFixed(3)}` +
     `&v=${state.versi}`, true);
 }
@@ -615,6 +675,16 @@ for (const name of CAPTION_STYLE) {
     });
   }
 }
+const saveGlow = () => tellCaption("gaya", {
+  warna_cahaya: $("cahaya-otomatis").checked ? null : $("warna-cahaya").value.slice(1).toUpperCase(),
+});
+onChange("warna-cahaya", saveGlow);
+$("cahaya-otomatis").addEventListener("change", saveGlow);
+$("tambah-variasi").addEventListener("click", () => saveMotions([...motions(), motions().at(-1)]));
+$("putar-contoh").addEventListener("click", () => {
+  isMoving = !isMoving;
+  draw();
+});
 const editWord = (data) => word && tellCaption("kata", { sumber: word.sumber, nomor: word.nomor, ...data });
 onChange("kata-teks", (field) => {
   if (field.value.trim()) editWord({ teks: field.value });
